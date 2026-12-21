@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import shutil
@@ -53,18 +54,21 @@ RATE = 48000
 HCI_CONNECTION_TIMEOUT = 0x08  # link lost (out of range)
 HCI_REMOTE_USER_TERMINATED = 0x13  # the AirPods left (case, or another device took them)
 FRESH_FROM_CASE_S = 15  # after leaving the case, claim even if another device is grabbing them
-RETRY_S = 5  # minimum time between connection attempts
-WORN_DEBOUNCE_S = 2.0  # a bud must stay out of the case and in an ear this long before we claim
+RETRY_S = 3  # minimum time between connection attempts (a failed page already takes seconds)
+WORN_DEBOUNCE_S = 1.0  # a bud must stay out of the case and in an ear this long before we claim
 NO_KEYS_RETRY_S = 10  # until we know the identity key we can only retry on a timer
 HEALTH_TICK_S = 0.02  # event-loop stall probe
 STALL_MS = 100  # log stalls longer than this
 HEALTH_REPORT_S = 1.0  # how often buffer counters are checked (logged only when they change)
 CLOCK_REPORT_S = 300  # how often the speaker clock correction is logged
-STALE_BACKLOG = 8  # A2DP packets waiting beyond what the controller holds: drop new ones past this
-ADAPTER_CHECK_S = 5  # ask the adapter something this often...
-ADAPTER_TIMEOUT_S = 3  # ...expecting an answer within this...
-ADAPTER_DEAD_S = 20  # ...and give up (exit, to be restarted) after this long without one
-STARTUP_GRACE_S = 60  # opening the adapter and loading its firmware may take this long
+STALE_BACKLOG = 16  # A2DP packets waiting beyond what the controller holds: drop new ones past this
+ADAPTER_CHECK_S = 2  # ask the adapter something this often...
+ADAPTER_TIMEOUT_S = 2  # ...expecting an answer within this (it answers in milliseconds)...
+ADAPTER_DEAD_S = 6  # ...and give up (exit, to be restarted) after this long without one
+STARTUP_GRACE_S = 10  # opening the adapter takes < 1 s (a few s when it loads its firmware)
+RESUME_S = 30  # after an abrupt restart, take back the AirPods the bridge had this recently
+STATE_SAVE_S = 2  # while connected, note it this often (for the resume above)
+AAP_SETTLE_S = 0.5  # after the AAP handshake, before opening A2DP
 
 
 def apple_proximity(data_bytes: bytes) -> bytes | None:
@@ -104,6 +108,8 @@ class Bridge:
         self.device = None
         self.stale_dropped = 0  # A2DP packets not sent because the radio was jammed
         self.adapter_ok_at: float | None = None  # last time the adapter answered
+        self.state_file = spike.HERE / "bridge-state.json"
+        self.resume_until = self.resume_window()  # claim like fresh from the case until then
 
     # ---- BLE proximity -> policy ---------------------------------------------------------------
     def on_advertisement(self, adv) -> None:
@@ -133,26 +139,55 @@ class Bridge:
         if text != self.last_state:
             self.last_state = text
             print(f"[{ts()}] AirPods: {text}")
-        if state.this_pod_in_case:
-            self.last_in_case = now
-            if not self.armed:
-                print(f"[{ts()}] back in the case: the bridge will claim them when you wear them")
-            self.armed = True
-            if not state.any_in_ear:  # this bud is in the case and the other is not worn
-                self.worn_since = None
-            return
         if not state.any_in_ear:
             self.worn_since = None
+            if state.this_pod_in_case:  # put away: this bud in the case and nothing worn
+                self.last_in_case = now
+                if not self.armed:
+                    print(f"[{ts()}] back in the case: the bridge will claim them when you wear them")
+                self.armed = True
             return
+        # A bud is worn: this one, or the other one while this one sits in the case (one bud in
+        # use). An advert from a bud in the case must not count as "back in the case" then:
+        # that would re-arm and refresh the fresh-from-case window, fighting the phone.
         if self.worn_since is None:
             self.worn_since = now
         if self.connected or not self.armed or now - self.worn_since < WORN_DEBOUNCE_S:
             return
-        fresh = now - self.last_in_case < FRESH_FROM_CASE_S
+        fresh = now - self.last_in_case < FRESH_FROM_CASE_S or now < self.resume_until
         if state.connected_somewhere and not fresh:
             return  # worn and in use by another device: leave them alone
         if now - self.last_attempt >= RETRY_S:
             self.wake.set()
+
+    # ---- resume after the bridge itself died -----------------------------------------------------
+    def resume_window(self) -> float:
+        """If the previous bridge process had the AirPods until moments ago and died without a clean
+        disconnect (stuck USB, crash), take them back as if fresh from the case, even if the phone
+        grabbed them meanwhile: you never chose the phone."""
+        try:  # kept, not deleted: if this process dies too before reconnecting, the next still resumes
+            saved = json.loads(self.state_file.read_text())
+        except (OSError, ValueError):
+            return 0.0
+        age = time.time() - float(saved.get("connected_at", 0))
+        if saved.get("address") != self.address or not 0 <= age < RESUME_S:
+            return 0.0
+        print(f"[{ts()}] the bridge had the AirPods {age:.0f} s ago: taking them back if you wear them")
+        return time.monotonic() + RESUME_S
+
+    async def remember_connected(self) -> None:
+        while True:
+            try:
+                self.state_file.write_text(json.dumps({"address": self.address, "connected_at": time.time()}))
+            except OSError:
+                pass
+            await asyncio.sleep(STATE_SAVE_S)
+
+    def forget_connected(self) -> None:
+        try:
+            self.state_file.unlink()
+        except OSError:
+            pass
 
     def on_connection(self, conn) -> None:
         """The AirPods reconnect on their own to the last host they used: take that connection."""
@@ -215,7 +250,7 @@ class Bridge:
             if self.irk is None:
                 aap.send(proximity.REQUEST_PROXIMITY_KEYS)
             tasks.append(asyncio.create_task(self.drain_reports(aap)))
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(AAP_SETTLE_S)
             stream, pump = await spike.start_a2dp(
                 conn,
                 "system audio",
@@ -226,14 +261,20 @@ class Bridge:
             tasks.append(asyncio.create_task(self.keep_mic_running(aap)))
             tasks.append(asyncio.create_task(VolumeSync(self.speaker).run(conn)))
             tasks.append(asyncio.create_task(self.watch_health()))
+            tasks.append(asyncio.create_task(self.remember_connected()))
             print(f"[{ts()}] bridge connected: speaker '{SINK_DESC}', microphone '{MIC_DESC}'")
             waiters = [asyncio.create_task(gone.wait()), asyncio.create_task(self.stop.wait())]
             await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
             for w in waiters:
                 w.cancel()
-        except Exception as error:  # noqa: BLE001 - keep the daemon alive
+        except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - keep the daemon alive
+            # Bumble aborts pending requests with CancelledError when the link drops mid-setup
+            # ("abort: disconnection event occurred"): a failed session, not our shutdown.
+            if isinstance(error, asyncio.CancelledError) and asyncio.current_task().cancelling():
+                raise
             print(f"[{ts()}] session error: {error!r}")
-            traceback.print_exc()
+            if not isinstance(error, asyncio.CancelledError):
+                traceback.print_exc()
         finally:
             for t in tasks:
                 t.cancel()
@@ -397,6 +438,8 @@ class Bridge:
                     break
                 self.wake.clear()
                 reason = await self.session()
+                if reason != 0x00:  # 0x00: the adapter went away under us (USB), not the AirPods
+                    self.forget_connected()  # an orderly end: nothing to resume after a restart
                 if reason is None:
                     continue
                 if reason == HCI_REMOTE_USER_TERMINATED and self.worn_at_disconnect:

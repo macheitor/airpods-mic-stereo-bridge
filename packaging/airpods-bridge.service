@@ -8,9 +8,12 @@ After=pipewire.service wireplumber.service pipewire-pulse.service
 Type=simple
 WorkingDirectory=%h/projects/pods
 ExecStart=%h/projects/pods/.venv/bin/python -u %h/projects/pods/airpods_bridge.py
-# If the UB500 is unplugged or the bridge fails, try again.
+# If the UB500 is unplugged, stuck (the bridge exits) or the bridge fails, try again: after 2 s,
+# backing off up to 30 s while it keeps failing (adapter unplugged).
 Restart=always
-RestartSec=5
+RestartSec=2
+RestartSteps=5
+RestartMaxDelaySec=30
 
 [Install]
 # default.target, not graphical-session.target: Cinnamon never starts the latter.

@@ -44,6 +44,7 @@ from bumble.transport import open_transport
 from sbc_encoder import SbcEncoder
 
 HERE = pathlib.Path(__file__).resolve().parent
+PAGE_TIMEOUT_S = 10
 TRANSPORT = os.environ.get("SPIKE_TRANSPORT", "usb:2357:0604")  # TP-Link UB500
 KEYS_FILE = HERE / "spike-keys.json"
 os.environ.setdefault("BUMBLE_RTK_FIRMWARE_DIR", str(HERE / "firmware"))
@@ -144,7 +145,8 @@ async def cmd_scan(seconds: float) -> None:
 
 async def connect(device: Device, address: str):
     print(f"[{ts()}] connecting to {address} ...")
-    conn = await device.connect(address, transport=PhysicalTransport.BR_EDR, timeout=20)
+    # Reachable AirPods answer a page in 1-2 s; meanwhile the bridge cannot take their own call
+    conn = await device.connect(address, transport=PhysicalTransport.BR_EDR, timeout=PAGE_TIMEOUT_S)
     print(f"[{ts()}] ACL up, authenticating (pairs on first run) ...")
     await conn.authenticate()
     await conn.encrypt()
@@ -300,12 +302,39 @@ def pcm_source(play: str, rate: int, seconds: float):
             yield data
 
 
-def sbc_packets(encoder: SbcEncoder, pcm_chunks, mtu: int, skip=None):
-    """Turns PCM into A2DP media packets (RTP header + SBC payload header + frames).
+class PacedPump(MediaPacketPump):
+    """Bumble's MediaPacketPump (each packet sent when its time comes), plus an optional skip():
+    if it is true when a packet's time comes, that packet is dropped instead of queued behind a
+    jammed radio. Its sequence number and time are used up all the same, so the AirPods see a
+    lost packet and the stream stays on time. Deciding at send time keeps the pacing: a packet is
+    never dropped before its time (dropping in the generator once ran it minutes ahead)."""
 
-    skip(): if given and true, the packet is dropped (its sequence number and time still advance,
-    so the AirPods see a lost packet): stale audio is not worth sending late over a jammed radio.
-    """
+    def __init__(self, packets, skip=None) -> None:
+        super().__init__(packets)
+        self.skip = skip
+
+    async def start(self, rtp_channel) -> None:
+        async def pump_packets():
+            start_time = start_timestamp = None
+            try:
+                async for packet in self.packets:
+                    if start_time is None:
+                        start_time, start_timestamp = self.clock.now(), packet.timestamp_seconds
+                    delay = start_time + (packet.timestamp_seconds - start_timestamp) - self.clock.now()
+                    if delay > 0:
+                        await self.clock.sleep(delay)
+                    if self.skip is None or not self.skip():
+                        rtp_channel.write(bytes(packet))
+            except asyncio.CancelledError:
+                pass
+            finally:
+                self.completed.set()
+
+        self.pump_task = asyncio.create_task(pump_packets())
+
+
+def sbc_packets(encoder: SbcEncoder, pcm_chunks, mtu: int):
+    """Turns PCM into A2DP media packets (RTP header + SBC payload header + frames)."""
 
     async def generate():
         per_packet = max(1, min(15, (mtu - 12 - 1) // encoder.frame_length))
@@ -321,8 +350,7 @@ def sbc_packets(encoder: SbcEncoder, pcm_chunks, mtu: int, skip=None):
                 if len(frames) == per_packet:
                     packet = MediaPacket(2, 0, 0, 0, seq, samples, 0, [], 96, bytes([len(frames)]) + b"".join(frames))
                     packet.timestamp_seconds = samples / encoder.rate
-                    if skip is None or not skip():
-                        yield packet
+                    yield packet
                     seq = (seq + 1) & 0xFFFF
                     samples += per_packet * encoder.samples_per_frame
                     frames = []
@@ -368,7 +396,7 @@ async def start_a2dp(conn, play: str, seconds: float, pcm_factory=None, skip=Non
         c.service_category == AVDTP_DELAY_REPORTING_SERVICE_CATEGORY for c in sink.capabilities
     )
     chunks = pcm_factory(rate, encoder.codesize) if pcm_factory else pcm_source(play, rate, seconds)
-    pump = MediaPacketPump(sbc_packets(encoder, chunks, protocol.l2cap_channel.peer_mtu, skip))
+    pump = PacedPump(sbc_packets(encoder, chunks, protocol.l2cap_channel.peer_mtu), skip)
     source = protocol.add_source(caps, pump, delay_reporting)
     stream = await protocol.create_stream(source, sink)
     await stream.start()

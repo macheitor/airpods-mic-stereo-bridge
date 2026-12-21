@@ -167,8 +167,19 @@ emparejar otra vez: un emparejamiento nuevo del mismo adaptador invalida la clav
   `Bluetooth backlog` o `late A2DP packets dropped` apunta a la radio o al USB: conecta el adaptador
   fuera de hubs (un alargador USB 2.0 sirve), lejos de puertos USB 3 y de otros receptores de 2,4 GHz.
   Si persisten, `PODS_BITPOOL=45` baja un poco la calidad SBC a cambio de más margen.
-- **El adaptador deja de responder (USB atascado).** El puente lo detecta en ~20 s, se cierra y el
-  lanzador (Windows) o systemd (Linux) lo vuelven a arrancar.
+- **El adaptador deja de responder (USB atascado).** El puente lo detecta en ~6 s, se cierra y el
+  lanzador (Windows) o systemd (Linux) lo vuelven a arrancar; si tenías los AirPods puestos, los recupera.
+
+## Pruebas
+
+`tests/sim_airpods.py` simula los casos de uso de los AirPods (estuche, uno o dos auriculares,
+el iPhone que se los lleva, fuera de alcance, reinicios del puente...) contra la lógica real del
+puente, sin adaptador ni audio. Tarda un par de minutos:
+
+```
+.venv/bin/python tests/sim_airpods.py          # Linux
+.venv\Scripts\python tests\sim_airpods.py      # Windows
+```
 
 ## Licencias
 
