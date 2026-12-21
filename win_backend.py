@@ -1,0 +1,464 @@
+"""Windows audio backend: the bridge's speaker and microphone, with no driver of our own.
+
+Windows apps cannot create audio devices without a driver, so:
+  * Speaker: an output nobody listens to (default: the PC's unused S/PDIF output). Windows plays
+    to it as usual and LivePcm records it with WASAPI loopback, then feeds the A2DP encoder.
+    Any output works, e.g. a virtual cable's Input. Rename it to "AirPods" in Windows if you like
+    (then set PODS_SPEAKER to the new name).
+  * Microphone: one virtual cable (free VB-CABLE). LiveMic plays the AirPods' microphone into
+    "CABLE Input"; apps record from "CABLE Output".
+
+Settings (environment variables):
+  PODS_SPEAKER       text in the speaker output's name, or its endpoint id (default "S/PDIF")
+  PODS_MIC_CABLE     driver name of the microphone cable, the part in brackets (default
+                     "VB-Audio Virtual Cable"), so its endpoints can be renamed freely
+  PODS_SWITCH_DEFAULT=0  do not make them the default devices while connected
+
+Unlike PipeWire's virtual nodes these devices always exist. So while the AirPods are connected
+we make them the default speaker and microphone, and restore the previous defaults afterwards;
+otherwise Windows would play into a dead output while the AirPods are on the iPhone.
+
+  python win_backend.py devices   lists the audio endpoints and which ones the bridge uses
+  python win_backend.py volume    checks that the speaker's volume slider scales what we record
+                                  by the dB Windows reports (that is what the bridge undoes)
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import queue
+import subprocess
+import sys
+import threading
+import warnings
+
+# soundcard and comtypes must agree on the COM threading model (multithreaded), or importing the
+# second one fails with "cannot change thread mode after it is set".
+# Import order matters. soundcard initialises COM (multithreaded) on import and fails if COM is
+# already initialised in this thread, so it goes first. comtypes then joins the same mode, and
+# PortAudio (sounddevice) tolerates whatever it finds.
+sys.coinit_flags = 0  # COINIT_MULTITHREADED, read by comtypes on import
+
+import soundcard  # noqa: E402
+import comtypes  # noqa: E402, F401
+import numpy as np  # noqa: E402
+import sounddevice as sd  # noqa: E402
+
+HERE = pathlib.Path(__file__).resolve().parent
+SPEAKER = os.environ.get("PODS_SPEAKER", "S/PDIF")
+MIC_CABLE = os.environ.get("PODS_MIC_CABLE", "VB-Audio Virtual Cable")
+SWITCH_DEFAULT = os.environ.get("PODS_SWITCH_DEFAULT", "1") != "0"
+SINK_DESC = f"{SPEAKER} (loopback)"
+MIC_DESC = f"CABLE Output ({MIC_CABLE})"
+ELD2PCM = HERE / "tools/eld2wav/target/release/eld2pcm.exe"
+MIC_RATE = 64000
+RENDER, CAPTURE = 0, 1
+
+
+# ---- finding the endpoints ------------------------------------------------------------------------
+_com_state = threading.local()
+
+
+def _com() -> None:
+    """COM must be initialised in every thread that talks to Core Audio (asyncio.to_thread pools)."""
+    if getattr(_com_state, "ready", False):
+        return
+    import comtypes
+
+    try:
+        comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+    except OSError:
+        pass  # already initialised in this thread
+    _com_state.ready = True
+
+
+def _endpoints(flow: int):
+    """(id, friendly name, AudioDevice) of the active endpoints of one direction."""
+    from pycaw.constants import DEVICE_STATE
+    from pycaw.utils import AudioUtilities
+
+    _com()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # pycaw warns about properties it cannot read
+        for dev in AudioUtilities.GetAllDevices(flow, DEVICE_STATE.ACTIVE.value):
+            if dev is not None:
+                yield dev.id, dev.FriendlyName or "", dev
+
+
+def _is_mic_cable(name: str) -> bool:
+    # VB-CABLE also has "CABLE In 16ch", which feeds the same cable: either would do, prefer the plain one
+    return name.lower().endswith(f"({MIC_CABLE})".lower()) and "16ch" not in name.lower()
+
+
+def _speaker():
+    """(id, name, AudioDevice) of the output we record by loopback, or None."""
+    for dev_id, name, dev in _endpoints(RENDER):
+        if SPEAKER == dev_id or SPEAKER.lower() in name.lower():
+            return dev_id, name, dev
+    return None
+
+
+def _mic_endpoint(flow: int):
+    for dev_id, name, dev in _endpoints(flow):
+        if _is_mic_cable(name):
+            return dev_id, name, dev
+    return None
+
+
+def _mic_output_device() -> int:
+    """PortAudio (WASAPI) index of the cable's playback side, where we play the microphone."""
+    hostapi = next(i for i, h in enumerate(sd.query_hostapis()) if "WASAPI" in h["name"])
+    for index, dev in enumerate(sd.query_devices()):
+        if dev["hostapi"] == hostapi and dev["max_output_channels"] > 0 and _is_mic_cable(dev["name"]):
+            return index
+    raise RuntimeError(f"microphone cable not found: the playback side of '{MIC_CABLE}'. Is VB-CABLE installed?")
+
+
+def _default_id(flow: int, role: int) -> str | None:
+    import comtypes
+    from pycaw.utils import AudioUtilities
+
+    _com()
+    try:
+        return AudioUtilities.GetDeviceEnumerator().GetDefaultAudioEndpoint(flow, role).GetId()
+    except comtypes.COMError:
+        return None  # no default device for that role
+
+
+ROLES = (0, 1, 2)  # eConsole, eMultimedia, eCommunications
+
+
+class DefaultSwitch:
+    """Makes an endpoint the default for every role, and puts back the previous defaults later."""
+
+    def __init__(self, dev_id: str | None, flow: int) -> None:
+        self.flow = flow
+        self.previous: dict[int, str] = {}
+        self.ours = dev_id if SWITCH_DEFAULT else None
+        if not self.ours:
+            return
+        for role in ROLES:
+            current = _default_id(flow, role)
+            if current and current != self.ours:
+                self.previous[role] = current
+            self._set(self.ours, role)
+
+    @staticmethod
+    def _set(dev_id: str, role: int) -> None:
+        from pycaw.constants import ERole
+        from pycaw.utils import AudioUtilities
+
+        try:
+            AudioUtilities.SetDefaultDevice(dev_id, [ERole(role)])
+        except OSError as error:
+            print(f"could not change the default audio device: {error}")
+
+    def restore(self) -> None:
+        if not self.ours:
+            return
+        for role, dev_id in self.previous.items():
+            if _default_id(self.flow, role) == self.ours:  # the user did not pick another meanwhile
+                self._set(dev_id, role)
+        self.ours = None
+
+
+# ---- jitter buffer --------------------------------------------------------------------------------
+class JitterBuffer:
+    """Bytes in on one clock, out on another: pads with silence on underrun, drops on overrun."""
+
+    def __init__(self, bytes_per_ms: int, frame: int, prefill_ms: int, max_ms: int) -> None:
+        self.bytes_per_ms = bytes_per_ms
+        self.frame = frame
+        self.prefill = prefill_ms * bytes_per_ms
+        self.max = max_ms * bytes_per_ms
+        self.buf = bytearray()
+        self.lock = threading.Lock()
+        self.primed = False
+        self.underruns = 0
+        self.dropped_ms = 0
+
+    def push(self, data: bytes) -> None:
+        with self.lock:
+            self.buf += data
+            if len(self.buf) > self.max:
+                excess = len(self.buf) - self.prefill
+                excess -= excess % self.frame
+                del self.buf[:excess]
+                self.dropped_ms += excess // self.bytes_per_ms
+
+    def pull(self, size: int) -> bytes:
+        with self.lock:
+            if not self.primed:
+                if len(self.buf) < self.prefill:
+                    return bytes(size)
+                self.primed = True
+            if len(self.buf) >= size:
+                out = bytes(self.buf[:size])
+                del self.buf[:size]
+                return out
+            out = bytes(self.buf) + bytes(size - len(self.buf))
+            self.buf.clear()
+            self.primed = False  # refill before resuming, avoids crackle
+            self.underruns += 1
+            return out
+
+
+# ---- speaker: loopback of the speaker output -> A2DP ----------------------------------------------
+class LivePcm:
+    """Records the speaker output by loopback and hands 16-bit stereo PCM to the A2DP encoder."""
+
+    BLOCK = 480  # frames per read (10 ms at 48 kHz)
+
+    def __init__(self, rate: int, prefill_ms: int = 60, max_ms: int = 250) -> None:
+        found = _speaker()
+        if not found:
+            raise RuntimeError(f"speaker output '{SPEAKER}' not found")
+        self.rate = rate
+        self.jitter = JitterBuffer(rate * 4 // 1000, 4, prefill_ms, max_ms)
+        # Loopback records after the output's volume slider (measured: exactly the dB Windows
+        # reports). The volume is sent to the AirPods instead (AVRCP), so we undo it here.
+        self.compensation = 1.0
+        self.loopback = soundcard.get_microphone(found[0], include_loopback=True)
+        self.stopping = threading.Event()
+        self.switch = DefaultSwitch(found[0], RENDER)
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def set_volume(self, volume: float, muted: bool, db: float | None = None, hardware: bool = True) -> None:
+        """volume is the slider (0..1); db is the gain Windows applies for it (Core Audio).
+
+        hardware=True: the AirPods apply the volume (AVRCP), so undo Windows' attenuation here.
+        hardware=False: no AVRCP, keep Windows' software volume as it is.
+        """
+        if not hardware:
+            self.compensation = 1.0
+            return
+        gain = 0.0 if muted else (10 ** (db / 20) if db is not None else volume)
+        self.compensation = 0.0 if gain < 1e-6 else 1.0 / min(gain, 1.0)
+
+    def _reader(self) -> None:
+        # With nothing playing, WASAPI loopback delivers no packets; soundcard returns zeros at the
+        # normal pace instead (measured), so the A2DP side keeps getting steady silence.
+        try:
+            with self.loopback.recorder(samplerate=self.rate, channels=2, blocksize=self.BLOCK) as rec:
+                while not self.stopping.is_set():
+                    samples = rec.record(numframes=self.BLOCK).reshape(-1) * self.compensation
+                    self.jitter.push((np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
+        except Exception as error:  # noqa: BLE001 - endpoint removed, format change...
+            print(f"speaker loopback stopped: {error!r}")
+
+    @property
+    def underruns(self) -> int:
+        return self.jitter.underruns
+
+    def chunks(self, codesize: int):
+        while True:
+            yield self.jitter.pull(codesize)
+
+    def close(self) -> None:
+        self.stopping.set()
+        self.switch.restore()
+
+
+# ---- microphone: AirPods uplink -> eld2pcm -> mic cable -------------------------------------------
+class LiveMic:
+    """AAC-ELD units from the AirPods -> eld2pcm -> played into the mic cable (same API as Linux).
+
+    write() is called from the Bluetooth event loop and must never block it: units go into a
+    bounded queue drained by a thread. If the decoder falls behind, old units are dropped.
+    """
+
+    def __init__(self, max_units: int = 40, prefill_ms: int = 60, max_ms: int = 300) -> None:
+        device = _mic_output_device()
+        self.decoder = subprocess.Popen(
+            [str(ELD2PCM)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            # Under pythonw (logon task) there is no valid stderr to inherit: DuplicateHandle fails
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.queue: queue.Queue[bytes | None] = queue.Queue(maxsize=max_units)
+        self.dropped = 0
+        self.jitter = JitterBuffer(MIC_RATE * 2 // 1000, 2, prefill_ms, max_ms)
+        found = _mic_endpoint(CAPTURE)
+        self.switch = DefaultSwitch(found[0] if found else None, CAPTURE)
+        self.stream = sd.RawOutputStream(
+            device=device,
+            samplerate=MIC_RATE,
+            channels=1,
+            dtype="int16",
+            latency="low",
+            extra_settings=sd.WasapiSettings(auto_convert=True),  # Windows resamples to the cable's rate
+            callback=self._callback,
+        )
+        threading.Thread(target=self._writer, daemon=True).start()
+        threading.Thread(target=self._reader, daemon=True).start()
+        self.stream.start()
+
+    def write(self, unit: bytes) -> None:
+        try:
+            self.queue.put_nowait(unit)
+        except queue.Full:
+            self.dropped += 1
+            try:
+                self.queue.get_nowait()
+                self.queue.put_nowait(unit)
+            except (queue.Empty, queue.Full):
+                pass
+
+    def _writer(self) -> None:
+        while (unit := self.queue.get()) is not None:
+            try:
+                self.decoder.stdin.write(unit)
+                self.decoder.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                return
+
+    def _reader(self) -> None:
+        while pcm := self.decoder.stdout.read1(4096):
+            self.jitter.push(pcm)
+
+    def _callback(self, outdata, frames, time, status) -> None:  # PortAudio's thread
+        outdata[:] = self.jitter.pull(len(outdata))
+
+    def close(self) -> None:
+        try:
+            self.queue.put_nowait(None)
+        except queue.Full:
+            pass
+        try:
+            self.stream.stop()
+            self.stream.close()
+        finally:
+            self.decoder.terminate()
+            self.switch.restore()
+
+
+# ---- system volume of the speaker output (Core Audio) ---------------------------------------------
+class SystemVolume:
+    """Reads and writes the speaker output's volume slider (same role as wpctl on Linux)."""
+
+    def __init__(self) -> None:
+        self.local = threading.local()  # COM interfaces belong to the thread that made them
+
+    def _volume(self):
+        vol = getattr(self.local, "volume", None)
+        if vol is None:
+            found = _speaker()
+            if not found:
+                return None
+            vol = self.local.volume = found[2].EndpointVolume
+        return vol
+
+    def get(self) -> tuple[float, bool, float] | None:
+        """(slider 0..1, muted, gain in dB)."""
+        import comtypes
+
+        try:
+            vol = self._volume()
+            if vol is None:
+                return None
+            return vol.GetMasterVolumeLevelScalar(), bool(vol.GetMute()), vol.GetMasterVolumeLevel()
+        except comtypes.COMError:
+            self.local.volume = None  # endpoint went away: look it up again next time
+            return None
+
+    def set(self, volume: float) -> None:
+        import comtypes
+
+        try:
+            vol = self._volume()
+            if vol is not None:
+                vol.SetMasterVolumeLevelScalar(max(0.0, min(1.0, volume)), None)
+        except comtypes.COMError:
+            self.local.volume = None
+
+
+def check() -> None:
+    """Fails early, with a useful message, if something the backend needs is missing."""
+    if not ELD2PCM.exists():
+        raise SystemExit("build the decoder first: cargo build --release --manifest-path tools/eld2wav/Cargo.toml")
+    if not _speaker():
+        raise SystemExit(f"speaker output '{SPEAKER}' not found (set PODS_SPEAKER; see: python win_backend.py devices)")
+    if not _mic_endpoint(CAPTURE):
+        raise SystemExit(f"microphone cable '{MIC_CABLE}' not found. Is VB-CABLE installed?")
+    try:
+        _mic_output_device()
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from None
+
+
+# ---- diagnostics ----------------------------------------------------------------------------------
+def _cmd_devices() -> None:
+    speaker = _speaker()
+    for flow, label in ((RENDER, "Playback"), (CAPTURE, "Recording")):
+        print(f"{label} endpoints:")
+        for dev_id, name, _ in _endpoints(flow):
+            tag = ""
+            if flow == RENDER and speaker and dev_id == speaker[0]:
+                tag = "   <- bridge speaker (Windows plays here, the bridge records it)"
+            elif _is_mic_cable(name):
+                tag = "   <- mic cable" + (" (the bridge plays the mic here)" if flow == RENDER else " (apps record here)")
+            print(f"  {name}{tag}")
+    try:
+        check()
+        print("\neverything found: the bridge can run")
+    except SystemExit as error:
+        print(f"\n{error}")
+
+
+def _cmd_volume() -> None:
+    """Plays a tone to the speaker at two slider positions and measures what loopback records."""
+    import time
+
+    found = _speaker()
+    if not found:
+        raise SystemExit(f"speaker output '{SPEAKER}' not found")
+    volume = SystemVolume()
+    original = volume.get()
+    rate = 48000
+    tone = (0.25 * np.sin(2 * np.pi * 440 * np.arange(rate * 2) / rate)).astype(np.float32)
+    player = soundcard.get_speaker(found[0])
+    loopback = soundcard.get_microphone(found[0], include_loopback=True)
+
+    def measure() -> float:
+        got: list[np.ndarray] = []
+        done = threading.Event()
+
+        def record() -> None:
+            with loopback.recorder(samplerate=rate, channels=1, blocksize=480) as rec:
+                while not done.is_set():
+                    got.append(rec.record(numframes=480))
+
+        thread = threading.Thread(target=record)
+        thread.start()
+        time.sleep(0.3)
+        player.play(tone, samplerate=rate, channels=1)
+        done.set()
+        thread.join(3)
+        data = np.concatenate(got).reshape(-1)
+        data = data[data != 0][rate // 2 : rate * 3 // 2]
+        return float(np.sqrt((data**2).mean())) if len(data) else 0.0
+
+    try:
+        volume.set(1.0)
+        full = measure()
+        volume.set(0.5)
+        half = measure()
+        _, _, db = volume.get()
+    finally:
+        if original:
+            volume.set(original[0])
+    if full < 1e-4:
+        raise SystemExit("recorded silence: is the speaker output muted?")
+    measured = 20 * np.log10(max(half, 1e-9) / full)
+    print(f"slider 100% -> rms {full:.4f}; slider 50% -> rms {half:.4f} ({measured:+.1f} dB; Windows reports {db:+.1f} dB)")
+    if abs(measured - db) < 1.0:
+        print("ok: the bridge's compensation (undo the reported dB) is right")
+    else:
+        print("unexpected: the slider does not scale loopback by the reported dB; compensation needs a look")
+
+
+if __name__ == "__main__":
+    {"devices": _cmd_devices, "volume": _cmd_volume}.get(sys.argv[1] if len(sys.argv) > 1 else "devices", _cmd_devices)()

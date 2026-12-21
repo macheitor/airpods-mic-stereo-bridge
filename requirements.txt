@@ -1,0 +1,12 @@
+# Versions tested on Linux Mint 22 (Python 3.12), 2026-12-21
+bumble==0.0.236
+numpy==2.5.5
+cryptography==51.0.1
+# Pulled in by bumble; libusb-package ships the libusb DLL on Windows
+libusb1==3.4.0
+libusb-package==1.0.26.4
+# Windows only (win_backend.py): tested on Windows 11 with Python 3.12, 2026-12-21
+sounddevice==0.5.6; sys_platform == "win32"
+pycaw==20260927; sys_platform == "win32"
+comtypes==1.5.0; sys_platform == "win32"
+soundcard==0.4.6; sys_platform == "win32"

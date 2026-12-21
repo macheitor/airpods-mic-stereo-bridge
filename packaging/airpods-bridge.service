@@ -1,0 +1,17 @@
+[Unit]
+Description=AirPods bridge (UB500 + Bumble): high-quality mic and stereo without HFP
+# Needs the user's PipeWire to create the virtual speaker and microphone.
+Wants=pipewire.service wireplumber.service pipewire-pulse.service
+After=pipewire.service wireplumber.service pipewire-pulse.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/pods
+ExecStart=%h/projects/pods/.venv/bin/python -u %h/projects/pods/airpods_bridge.py
+# If the UB500 is unplugged or the bridge fails, try again.
+Restart=always
+RestartSec=5
+
+[Install]
+# default.target, not graphical-session.target: Cinnamon never starts the latter.
+WantedBy=default.target

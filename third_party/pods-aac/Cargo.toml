@@ -1,0 +1,9 @@
+[package]
+name = "pods-aac"
+description = "Clean-room MIT ER AAC-ELD decoder, vendored from github.com/superultrainc/pods (crates/aac)"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]

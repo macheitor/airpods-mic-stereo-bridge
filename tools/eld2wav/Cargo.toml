@@ -1,0 +1,8 @@
+[package]
+name = "eld2wav"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pods-aac = { path = "../../third_party/pods-aac" }

@@ -1,0 +1,26 @@
+# Secrets: AirPods pairing link key and proximity keys. Never commit.
+spike-keys.json
+airpods-keys.json
+*-keys.json
+pods-keys/
+pods-keys.zip
+
+# Recordings (contain the user's voice) and logs
+capture-*.eld
+capture-*.wav
+bridge-mic-test.wav
+*.log
+*.log.old
+
+# Environments and builds
+.venv/
+__pycache__/
+tools/eld2wav/target/
+
+# Windows build of libsbc (LGPL 2.1): source cloned from kernel.org, built locally
+third_party/sbc/
+tools/sbc-win/build/
+sbc.dll
+
+# Local working notes
+HANDOFF.md
