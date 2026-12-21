@@ -300,8 +300,12 @@ def pcm_source(play: str, rate: int, seconds: float):
             yield data
 
 
-def sbc_packets(encoder: SbcEncoder, pcm_chunks, mtu: int):
-    """Turns PCM into A2DP media packets (RTP header + SBC payload header + frames)."""
+def sbc_packets(encoder: SbcEncoder, pcm_chunks, mtu: int, skip=None):
+    """Turns PCM into A2DP media packets (RTP header + SBC payload header + frames).
+
+    skip(): if given and true, the packet is dropped (its sequence number and time still advance,
+    so the AirPods see a lost packet): stale audio is not worth sending late over a jammed radio.
+    """
 
     async def generate():
         per_packet = max(1, min(15, (mtu - 12 - 1) // encoder.frame_length))
@@ -317,7 +321,8 @@ def sbc_packets(encoder: SbcEncoder, pcm_chunks, mtu: int):
                 if len(frames) == per_packet:
                     packet = MediaPacket(2, 0, 0, 0, seq, samples, 0, [], 96, bytes([len(frames)]) + b"".join(frames))
                     packet.timestamp_seconds = samples / encoder.rate
-                    yield packet
+                    if skip is None or not skip():
+                        yield packet
                     seq = (seq + 1) & 0xFFFF
                     samples += per_packet * encoder.samples_per_frame
                     frames = []
@@ -326,7 +331,7 @@ def sbc_packets(encoder: SbcEncoder, pcm_chunks, mtu: int):
     return generate()
 
 
-async def start_a2dp(conn, play: str, seconds: float, pcm_factory=None):
+async def start_a2dp(conn, play: str, seconds: float, pcm_factory=None, skip=None):
     """Opens AVDTP, picks the AirPods' SBC sink and starts streaming. Returns (stream, pump)."""
     version = await find_avdtp_service_with_connection(conn)
     if not version:
@@ -342,7 +347,8 @@ async def start_a2dp(conn, play: str, seconds: float, pcm_factory=None):
         raise RuntimeError("no SBC sink on the AirPods")
     info = next(c.media_codec_information for c in sink.capabilities if isinstance(c, MediaCodecCapabilities))
     rate = 48000 if info.sampling_frequency & SbcMediaCodecInformation.SamplingFrequency.SF_48000 else 44100
-    bitpool = min(53, info.maximum_bitpool_value)
+    # 53 is the usual high-quality SBC setting; PODS_BITPOOL lowers it (less airtime, more margin)
+    bitpool = min(int(os.environ.get("PODS_BITPOOL", "53")), info.maximum_bitpool_value)
     encoder = SbcEncoder(rate=rate, mode="joint", bitpool=bitpool)
     print(f"[{ts()}] SBC {rate} Hz joint stereo, bitpool {bitpool} ({encoder.bitrate / 1000:.0f} kbps)")
     caps = MediaCodecCapabilities(
@@ -362,7 +368,7 @@ async def start_a2dp(conn, play: str, seconds: float, pcm_factory=None):
         c.service_category == AVDTP_DELAY_REPORTING_SERVICE_CATEGORY for c in sink.capabilities
     )
     chunks = pcm_factory(rate, encoder.codesize) if pcm_factory else pcm_source(play, rate, seconds)
-    pump = MediaPacketPump(sbc_packets(encoder, chunks, protocol.l2cap_channel.peer_mtu))
+    pump = MediaPacketPump(sbc_packets(encoder, chunks, protocol.l2cap_channel.peer_mtu, skip))
     source = protocol.add_source(caps, pump, delay_reporting)
     stream = await protocol.create_stream(source, sink)
     await stream.start()

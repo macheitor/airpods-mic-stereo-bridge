@@ -4,7 +4,8 @@ What the system sees, for as long as the AirPods are connected:
   * a speaker    -> played to the AirPods over A2DP (stereo, SBC 48 kHz)
   * a microphone -> the AirPods' high-quality uplink mic (64 kHz, no HFP)
 Linux (pw_backend): virtual PipeWire devices "AirPods (UB500)" and "AirPods (UB500) Micrófono".
-Windows (win_backend): two virtual audio cables, made the default devices while connected.
+Windows (win_backend): loopback of an unused output (S/PDIF) and VB-CABLE, made the
+default devices while connected.
 
 Connection policy (the bridge always claims the AirPods, without fighting other devices):
   * It watches the AirPods' BLE proximity adverts (identified with their identity key).
@@ -25,13 +26,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import shutil
 import signal
 import sys
+import threading
 import time
 import traceback
 
-from bumble import l2cap
+from bumble import hci, l2cap
 
 import airpods_spike as spike
 import proximity
@@ -53,6 +56,15 @@ FRESH_FROM_CASE_S = 15  # after leaving the case, claim even if another device i
 RETRY_S = 5  # minimum time between connection attempts
 WORN_DEBOUNCE_S = 2.0  # a bud must stay out of the case and in an ear this long before we claim
 NO_KEYS_RETRY_S = 10  # until we know the identity key we can only retry on a timer
+HEALTH_TICK_S = 0.02  # event-loop stall probe
+STALL_MS = 100  # log stalls longer than this
+HEALTH_REPORT_S = 1.0  # how often buffer counters are checked (logged only when they change)
+CLOCK_REPORT_S = 300  # how often the speaker clock correction is logged
+STALE_BACKLOG = 8  # A2DP packets waiting beyond what the controller holds: drop new ones past this
+ADAPTER_CHECK_S = 5  # ask the adapter something this often...
+ADAPTER_TIMEOUT_S = 3  # ...expecting an answer within this...
+ADAPTER_DEAD_S = 20  # ...and give up (exit, to be restarted) after this long without one
+STARTUP_GRACE_S = 60  # opening the adapter and loading its firmware may take this long
 
 
 def apple_proximity(data_bytes: bytes) -> bytes | None:
@@ -90,6 +102,8 @@ class Bridge:
         self.speaker: LivePcm | None = None
         self.mic: LiveMic | None = None
         self.device = None
+        self.stale_dropped = 0  # A2DP packets not sent because the radio was jammed
+        self.adapter_ok_at: float | None = None  # last time the adapter answered
 
     # ---- BLE proximity -> policy ---------------------------------------------------------------
     def on_advertisement(self, adv) -> None:
@@ -203,10 +217,15 @@ class Bridge:
             tasks.append(asyncio.create_task(self.drain_reports(aap)))
             await asyncio.sleep(0.5)
             stream, pump = await spike.start_a2dp(
-                conn, "system audio", 0, pcm_factory=lambda rate, size: self.speaker.chunks(size)
+                conn,
+                "system audio",
+                0,
+                pcm_factory=lambda rate, size: self.speaker.chunks(size),
+                skip=self.radio_jammed,
             )
             tasks.append(asyncio.create_task(self.keep_mic_running(aap)))
             tasks.append(asyncio.create_task(VolumeSync(self.speaker).run(conn)))
+            tasks.append(asyncio.create_task(self.watch_health()))
             print(f"[{ts()}] bridge connected: speaker '{SINK_DESC}', microphone '{MIC_DESC}'")
             waiters = [asyncio.create_task(gone.wait()), asyncio.create_task(self.stop.wait())]
             await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
@@ -248,6 +267,99 @@ class Bridge:
                 self.keys.save(self.address, *keys)
                 print(f"[{ts()}] got the AirPods' proximity keys: automatic reconnection enabled")
 
+    def radio_jammed(self) -> bool:
+        """True when A2DP packets pile up (radio or USB not keeping up): new ones are dropped then.
+
+        Sending them late only delays the audio and bursts later; dropping them lets the AirPods
+        conceal the gap and keeps the audio on time once the link recovers.
+        """
+        queue = self.device.host.acl_packet_queue
+        if queue is None or queue.pending <= queue.max_in_flight + STALE_BACKLOG:
+            return False
+        self.stale_dropped += 1
+        return True
+
+    async def watch_health(self) -> None:
+        """Logs what makes the music cut out, with the time, to match against what you heard.
+
+        A2DP packets leave just in time (Bumble's pump has no lead), so an event-loop stall
+        starves the AirPods; so does a radio that cannot keep up (packets pile up in the queue).
+        The speaker buffer pads with silence on underrun and skips audio on overrun.
+        """
+        queue = self.device.host.acl_packet_queue
+        last = time.monotonic()
+        next_report = last + HEALTH_REPORT_S
+        before = None
+        peak = 0
+        next_clock = last + CLOCK_REPORT_S
+        while True:
+            await asyncio.sleep(HEALTH_TICK_S)
+            now = time.monotonic()
+            late_ms = (now - last - HEALTH_TICK_S) * 1000
+            last = now
+            if late_ms > STALL_MS:
+                print(f"[{ts()}] health: event loop stalled {late_ms:.0f} ms")
+            if queue is not None:
+                peak = max(peak, queue.pending)
+            if now < next_report:
+                continue
+            next_report = now + HEALTH_REPORT_S
+            counts = (self.speaker.underruns, self.speaker.dropped_ms, self.mic.dropped, self.stale_dropped)
+            if before is not None and counts != before:
+                underruns, dropped_ms, mic_dropped, stale = (a - b for a, b in zip(counts, before))
+                print(
+                    f"[{ts()}] health: speaker underruns +{underruns}, speaker skipped +{dropped_ms} ms,"
+                    f" mic units dropped +{mic_dropped}, late A2DP packets dropped +{stale}"
+                )
+            before = counts
+            clock = getattr(self.speaker, "clock", None)  # Windows: drift correction (JitterBuffer)
+            if clock is not None and now >= next_clock:
+                next_clock = now + CLOCK_REPORT_S
+                print(f"[{ts()}] health: speaker {clock()}")
+            if queue is not None and peak > queue.max_in_flight:
+                print(f"[{ts()}] health: Bluetooth backlog {peak} packets (controller holds {queue.max_in_flight})")
+            peak = 0
+
+    async def check_adapter(self) -> None:
+        """Asks the adapter for its address every few seconds; watchdog() acts if it stops answering.
+
+        A USB adapter can stall without the transport noticing (transfers that never complete):
+        the bridge would wait forever, deaf and mute.
+        """
+        failing = False
+        while True:
+            try:
+                await self.device.host.send_sync_command(
+                    hci.HCI_Read_BD_ADDR_Command(), response_timeout=ADAPTER_TIMEOUT_S
+                )
+                self.adapter_ok_at = time.monotonic()
+                if failing:
+                    print(f"[{ts()}] the Bluetooth adapter answers again")
+                failing = False
+            except Exception as error:  # noqa: BLE001 - timeout, transport lost...
+                if not failing:
+                    print(f"[{ts()}] the Bluetooth adapter does not answer: {error!r}")
+                failing = True
+            await asyncio.sleep(ADAPTER_CHECK_S)
+
+    def watchdog(self, done: threading.Event) -> None:
+        """A thread, so it works even if the event loop hangs: exits the process if the adapter is
+        stuck. The launcher (Windows) or systemd (Linux) starts the bridge again."""
+        started = time.monotonic()
+        while not done.wait(2):
+            now = time.monotonic()
+            ok_at = self.adapter_ok_at
+            if ok_at is None:
+                if now - started < STARTUP_GRACE_S:
+                    continue
+                why = f"no answer from the Bluetooth adapter {STARTUP_GRACE_S} s after starting"
+            elif now - ok_at > ADAPTER_DEAD_S:
+                why = f"the Bluetooth adapter has not answered for {now - ok_at:.0f} s (USB stuck?)"
+            else:
+                continue
+            print(f"[{ts()}] {why}: exiting so the bridge restarts", flush=True)
+            os._exit(3)  # a clean shutdown could hang on the stuck USB transfers
+
     async def keep_mic_running(self, aap: spike.Aap) -> None:
         # START the uplink, and START again if audio stalls while a bud is worn (Pods does the same).
         while True:
@@ -268,6 +380,7 @@ class Bridge:
             self.device.sdp_service_records.update(volume.sdp_records(0x00010002))
             self.device.on("advertisement", self.on_advertisement)
             self.device.on("connection", self.on_connection)
+            adapter_check = asyncio.create_task(self.check_adapter())
             if self.irk is None:
                 print(f"[{ts()}] no proximity keys yet: will connect on a timer until the AirPods hand them over")
                 self.wake.set()  # try once at start
@@ -292,6 +405,7 @@ class Bridge:
                     print(f"[{ts()}] AirPods went to another device: waiting until they are back in the case")
                 else:
                     print(f"[{ts()}] AirPods disconnected (reason 0x{reason:02x}): will reconnect when worn")
+            adapter_check.cancel()
             await self.device.stop_scanning()
 
     def close(self) -> None:
@@ -330,9 +444,12 @@ async def main_async(address: str | None = None) -> None:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, bridge.stop.set)
     print(f"[{ts()}] bridge started")
+    done = threading.Event()
+    threading.Thread(target=bridge.watchdog, args=(done,), daemon=True).start()
     try:
         await bridge.run()
     finally:
+        done.set()
         bridge.close()
         print(f"[{ts()}] bye")
 
@@ -343,6 +460,8 @@ def main() -> None:
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING)
+    if sys.platform == "win32":
+        backend.raise_priority()
     try:
         asyncio.run(main_async(args.address))
     except KeyboardInterrupt:  # Windows: Ctrl+C

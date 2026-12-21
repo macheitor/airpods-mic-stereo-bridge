@@ -163,20 +163,49 @@ class DefaultSwitch:
         self.ours = None
 
 
+def raise_priority() -> None:
+    """A2DP packets leave just in time: if Windows holds the bridge back, the music cuts out.
+    Scheduled tasks start below normal priority; ask for above normal, like audio apps do."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE  # a 64-bit pseudo-handle: not a C int
+    kernel32.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x8000):  # ABOVE_NORMAL_PRIORITY_CLASS
+        print(f"could not raise the priority (error {ctypes.get_last_error()})")
+
+
 # ---- jitter buffer --------------------------------------------------------------------------------
 class JitterBuffer:
-    """Bytes in on one clock, out on another: pads with silence on underrun, drops on overrun."""
+    """Bytes in on one clock, out on another.
+
+    The two clocks never run at exactly the same speed (e.g. the S/PDIF output vs. the system
+    clock that paces A2DP; typically tens of ppm). The buffer keeps its average level near the
+    prefill by taking out or repeating a single sample frame now and then (at most 0.1 %: inaudible),
+    instead of letting it run dry (a gap of silence) or overflow (a skip). Underrun and overrun
+    handling stay as the safety net.
+    """
+
+    DRIFT_TAU_S = 2.0  # averaging time of the buffer level
+    DRIFT_GAIN = 20.0  # ppm of correction per ms the average level is off the target
+    DRIFT_MAX_PPM = 1000.0
 
     def __init__(self, bytes_per_ms: int, frame: int, prefill_ms: int, max_ms: int) -> None:
         self.bytes_per_ms = bytes_per_ms
         self.frame = frame
         self.prefill = prefill_ms * bytes_per_ms
+        self.target_ms = float(prefill_ms)
         self.max = max_ms * bytes_per_ms
         self.buf = bytearray()
         self.lock = threading.Lock()
         self.primed = False
         self.underruns = 0
         self.dropped_ms = 0
+        self.level_ms: float | None = None  # average buffer level
+        self.ppm = 0.0  # current correction: >0 plays faster (takes frames out)
+        self.owed = 0.0  # fractional frames still to take out (>0) or repeat (<0)
+        self.adjusted = 0  # frames taken out or repeated so far
 
     def push(self, data: bytes) -> None:
         with self.lock:
@@ -193,6 +222,8 @@ class JitterBuffer:
                 if len(self.buf) < self.prefill:
                     return bytes(size)
                 self.primed = True
+            if len(self.buf) >= size + self.frame:
+                return self._pull_adjusted(size)
             if len(self.buf) >= size:
                 out = bytes(self.buf[:size])
                 del self.buf[:size]
@@ -201,7 +232,43 @@ class JitterBuffer:
             self.buf.clear()
             self.primed = False  # refill before resuming, avoids crackle
             self.underruns += 1
+            self.level_ms = None
+            self.owed = 0.0
             return out
+
+    def _pull_adjusted(self, size: int) -> bytes:
+        """Takes size bytes, first nudging the drift correction (lock held, enough data buffered)."""
+        level = len(self.buf) / self.bytes_per_ms
+        pulled_ms = size / self.bytes_per_ms
+        if self.level_ms is None:
+            self.level_ms = level
+        else:
+            self.level_ms += (level - self.level_ms) * min(1.0, pulled_ms / (self.DRIFT_TAU_S * 1000))
+        error = self.level_ms - self.target_ms
+        self.ppm = max(-self.DRIFT_MAX_PPM, min(self.DRIFT_MAX_PPM, error * self.DRIFT_GAIN))
+        self.owed += self.ppm * 1e-6 * (size // self.frame)
+        f = self.frame
+        if self.owed >= 1.0:  # buffer too full: take one frame out (output size+f, minus the middle one)
+            self.owed -= 1.0
+            self.adjusted += 1
+            middle = (size // f // 2) * f
+            out = bytes(self.buf[:middle]) + bytes(self.buf[middle + f : size + f])
+            del self.buf[: size + f]
+            return out
+        if self.owed <= -1.0:  # buffer running low: repeat one frame (input size-f)
+            self.owed += 1.0
+            self.adjusted += 1
+            middle = (size // f // 2) * f
+            out = bytes(self.buf[:middle]) + bytes(self.buf[middle - f : size - f])
+            del self.buf[: size - f]
+            return out
+        out = bytes(self.buf[:size])
+        del self.buf[:size]
+        return out
+
+    def clock(self) -> str:
+        level = "?" if self.level_ms is None else f"{self.level_ms:.0f}"
+        return f"clock correction {self.ppm:+.0f} ppm, buffer {level} ms (target {self.target_ms:.0f}), {self.adjusted} frames adjusted"
 
 
 # ---- speaker: loopback of the speaker output -> A2DP ----------------------------------------------
@@ -250,6 +317,13 @@ class LivePcm:
     @property
     def underruns(self) -> int:
         return self.jitter.underruns
+
+    @property
+    def dropped_ms(self) -> int:
+        return self.jitter.dropped_ms
+
+    def clock(self) -> str:
+        return self.jitter.clock()
 
     def chunks(self, codesize: int):
         while True:

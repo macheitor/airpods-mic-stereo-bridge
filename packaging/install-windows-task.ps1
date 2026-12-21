@@ -14,7 +14,8 @@ if (-not (Test-Path $pythonw)) { throw "no virtual environment: $pythonw" }
 $action = New-ScheduledTaskAction -Execute $pythonw -Argument ("`"$launcher`" $Address").Trim() -WorkingDirectory $root
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
 # No time limit, keep running on battery, and one instance only (the UB500 can be opened once).
-$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries `
+# Priority 4 = normal (the default, 7, is below normal); the bridge then raises itself to above normal.
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4 -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 
