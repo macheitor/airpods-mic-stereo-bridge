@@ -23,21 +23,75 @@ ELD2PCM = pathlib.Path(__file__).resolve().parent / "tools/eld2wav/target/releas
 
 
 # ---- media keys (the AirPods' stem presses, via AVRCP) -------------------------------------------
-PLAYERCTL = {"play_pause": "play-pause", "next": "next", "previous": "previous", "stop": "stop"}
-_no_playerctl_said = False
+# Sent to the media player over MPRIS (D-Bus), which every Linux player and desktop speaks: Spotify,
+# browsers, VLC... jeepney is pure Python (pip), so nothing has to be installed on the system.
+MPRIS_PREFIX = "org.mpris.MediaPlayer2."
+MPRIS_PATH = "/org/mpris/MediaPlayer2"
+MPRIS_PLAYER = "org.mpris.MediaPlayer2.Player"
+MPRIS_METHOD = {"play_pause": "PlayPause", "next": "Next", "previous": "Previous", "stop": "Stop"}
+_mpris_lock = threading.Lock()
+_mpris_conn = None
+_last_player: str | None = None  # the one we controlled last: preferred among paused players
+_media_error_said = False
+
+
+def _mpris_call(conn, bus_name: str, interface: str, member: str, signature: str = "", body: tuple = ()):
+    from jeepney import DBusAddress, new_method_call
+
+    address = DBusAddress(MPRIS_PATH if bus_name != "org.freedesktop.DBus" else "/org/freedesktop/DBus",
+                          bus_name=bus_name, interface=interface)
+    return conn.send_and_get_reply(new_method_call(address, member, signature, body), timeout=2).body
+
+
+def _pick_player(conn) -> str | None:
+    """Like playerctl: the player that is playing; else the one we used last; else any paused one."""
+    names = _mpris_call(conn, "org.freedesktop.DBus", "org.freedesktop.DBus", "ListNames")[0]
+    players = [n for n in names if n.startswith(MPRIS_PREFIX)]
+    status = {}
+    for name in players:
+        try:
+            status[name] = _mpris_call(
+                conn, name, "org.freedesktop.DBus.Properties", "Get", "ss", (MPRIS_PLAYER, "PlaybackStatus")
+            )[0][1]
+        except Exception:  # noqa: BLE001 - a player that does not answer
+            status[name] = "Stopped"
+    for wanted in ("Playing", "Paused"):
+        candidates = [n for n in players if status[n] == wanted]
+        if _last_player in candidates:
+            return _last_player
+        if candidates:
+            return candidates[0]
+    return _last_player if _last_player in players else (players[0] if players else None)
 
 
 def media_key(name: str) -> None:
-    """Sends the command to the active media player over MPRIS (playerctl: apt install playerctl)."""
-    global _no_playerctl_said
-    try:
-        subprocess.run(["playerctl", PLAYERCTL[name]], capture_output=True, timeout=3)
-    except FileNotFoundError:
-        if not _no_playerctl_said:
-            _no_playerctl_said = True
-            print("stem presses need playerctl: sudo apt install playerctl")
-    except subprocess.TimeoutExpired:
-        pass
+    """Sends play/pause, next... to the active media player over MPRIS."""
+    global _mpris_conn, _last_player, _media_error_said
+    with _mpris_lock:
+        for _ in range(2):  # a stale connection (session bus restarted): reconnect once
+            try:
+                if _mpris_conn is None:
+                    from jeepney.io.blocking import open_dbus_connection
+
+                    _mpris_conn = open_dbus_connection(bus="SESSION")
+                player = _pick_player(_mpris_conn)
+                if player is None:
+                    print("stem press: no media player is open")
+                    return
+                _mpris_call(_mpris_conn, player, MPRIS_PLAYER, MPRIS_METHOD[name])
+                _last_player = player
+                return
+            except Exception as error:  # noqa: BLE001 - no session bus, player gone...
+                last_error = error
+                try:
+                    if _mpris_conn is not None:
+                        _mpris_conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                _mpris_conn = None
+        if not _media_error_said:
+            _media_error_said = True
+            print(f"stem presses: cannot reach the media player over D-Bus ({last_error!r})")
 
 
 class LivePcm:

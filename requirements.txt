@@ -5,6 +5,8 @@ cryptography==51.0.1
 # Pulled in by bumble; libusb-package ships the libusb DLL on Windows
 libusb1==3.4.0
 libusb-package==1.0.26.4
+# Linux only (pw_backend.py): stem presses to the media player over D-Bus (MPRIS)
+jeepney==0.9.0; sys_platform == "linux"
 # Windows only (win_backend.py): tested on Windows 11 with Python 3.12, 2026-12-21
 sounddevice==0.5.6; sys_platform == "win32"
 pycaw==20260927; sys_platform == "win32"

@@ -29,7 +29,7 @@ Estado: funciona en Linux (PipeWire) y en Windows 11.
 
 1. Paquetes del sistema (Debian, Ubuntu, Mint):
    ```
-   sudo apt install git python3-venv libsbc1 pipewire-bin wireplumber playerctl
+   sudo apt install git python3-venv libsbc1 pipewire-bin wireplumber
    ```
    Rust con [rustup](https://rustup.rs): el `cargo` de los repositorios de Mint 22 es demasiado
    antiguo para este código (necesita la edición 2024).
@@ -147,7 +147,7 @@ emparejar otra vez: un emparejamiento nuevo del mismo adaptador invalida la clav
   los AirPods mueve el deslizador.
 - **Pulsar el tallo:** una pulsación es play/pausa, dos la siguiente pista y tres la anterior. En
   Windows llegan como las teclas multimedia del teclado; en Linux, al reproductor activo por MPRIS
-  (`playerctl`).
+  (Spotify, navegadores, VLC…), sin instalar nada más.
 - **Con el iPhone:** si eliges los AirPods en el iPhone mientras los llevas puestos, el puente no los
   reclama hasta que vuelvan al estuche. Para recuperarlos en el PC, guárdalos y vuelve a sacarlos:
   durante 15 s tras salir del estuche, el puente los reclama aunque otro dispositivo lo intente.
