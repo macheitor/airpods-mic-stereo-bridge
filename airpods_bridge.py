@@ -14,10 +14,15 @@ Connection policy (the bridge always claims the AirPods, without fighting other 
     it backs off until they have been back in the case.
   * If the link is lost (out of range), it reconnects as soon as they are worn and free again.
 
+  * On request (--claim) it takes them now, even from another device.
+
 Usage:
   .venv/bin/python airpods_bridge.py [AA:BB:CC:DD:EE:FF]          (Linux)
   .venv/Scripts/python airpods_bridge.py [AA:BB:CC:DD:EE:FF]      (Windows)
 Without an address it uses the AirPods paired in spike-keys.json.
+
+  .venv/bin/python airpods_bridge.py --claim
+asks the running bridge to connect the AirPods now, even if they are on the iPhone.
 Stop with Ctrl+C (or SIGTERM on Linux).
 """
 
@@ -70,6 +75,8 @@ RESUME_S = 30  # after an abrupt restart, take back the AirPods the bridge had t
 RESUME_IDLE_S = 300  # ...and for this long, if they only show an idle link (likely the dead bridge's)
 STATE_SAVE_S = 2  # while connected, note it this often (for the resume above)
 AAP_SETTLE_S = 0.5  # after the AAP handshake, before opening A2DP
+CLAIM_PORT = int(os.environ.get("PODS_CLAIM_PORT", "47811"))  # --claim talks to the bridge here (localhost)
+CLAIM_S = 30  # --claim keeps trying to connect for this long
 
 
 def apple_proximity(data_bytes: bytes) -> bytes | None:
@@ -112,6 +119,8 @@ class Bridge:
         self.state_file = spike.HERE / "bridge-state.json"
         self.resume_until = 0.0  # claim like fresh from the case until then
         self.resume_idle_until = 0.0  # claim from an idle link (no audio) until then
+        self.claim_until = 0.0  # --claim: connect now, whatever the AirPods are doing, until then
+        self.ready = asyncio.Event()  # set while connected with audio running
         self.resume_window()
 
     # ---- BLE proximity -> policy ---------------------------------------------------------------
@@ -157,13 +166,55 @@ class Bridge:
             self.worn_since = now
         if self.connected or not self.armed or now - self.worn_since < WORN_DEBOUNCE_S:
             return
-        fresh = now - self.last_in_case < FRESH_FROM_CASE_S or now < self.resume_until
+        fresh = now - self.last_in_case < FRESH_FROM_CASE_S or now < self.resume_until or self.claiming()
         if now < self.resume_idle_until and state.connection == proximity.LINK_IDLE:
             fresh = True  # probably still the link to the bridge that died, not a device using them
         if state.connected_somewhere and not fresh:
             return  # worn and in use by another device: leave them alone
         if now - self.last_attempt >= RETRY_S:
             self.wake.set()
+
+    # ---- --claim: connect now, on request ---------------------------------------------------------
+    def claiming(self) -> bool:
+        return time.monotonic() < self.claim_until
+
+    async def serve_claims(self) -> None:
+        """Listens on localhost for --claim. The command waits for the answer: connected or not."""
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                request = (await asyncio.wait_for(reader.readline(), 5)).strip()
+                if request != b"claim":
+                    return
+                if self.ready.is_set():
+                    reply = "already connected to this PC"
+                else:
+                    print(f"[{ts()}] claim requested: connecting to the AirPods now")
+                    self.claim_until = time.monotonic() + CLAIM_S
+                    self.armed = True  # an explicit request overrides "they went to another device"
+                    self.wake.set()
+                    writer.write(f"connecting (up to {CLAIM_S} s)...\n".encode())
+                    await writer.drain()
+                    try:
+                        await asyncio.wait_for(self.ready.wait(), CLAIM_S + 15)
+                        reply = "connected to this PC"
+                    except TimeoutError:
+                        reply = "could not reach them: are they out of the case and nearby?"
+                    self.claim_until = 0.0
+                writer.write(f"{reply}\n".encode())
+                await writer.drain()
+            except (OSError, TimeoutError):
+                pass
+            finally:
+                writer.close()
+
+        try:
+            server = await asyncio.start_server(handle, "127.0.0.1", CLAIM_PORT)
+        except OSError as error:
+            print(f"[{ts()}] --claim unavailable: cannot listen on port {CLAIM_PORT} ({error})")
+            return
+        async with server:
+            await server.serve_forever()
 
     # ---- resume after the bridge itself died -----------------------------------------------------
     def resume_window(self) -> None:
@@ -276,6 +327,8 @@ class Bridge:
             tasks.append(asyncio.create_task(self.watch_health()))
             tasks.append(asyncio.create_task(self.remember_connected()))
             print(f"[{ts()}] bridge connected: speaker '{SINK_DESC}', microphone '{MIC_DESC}'")
+            self.claim_until = 0.0
+            self.ready.set()
             waiters = [asyncio.create_task(gone.wait()), asyncio.create_task(self.stop.wait())]
             await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
             for w in waiters:
@@ -310,6 +363,7 @@ class Bridge:
                     obj.close()
             self.speaker = self.mic = None
             self.connected = False
+            self.ready.clear()
         return reason_box[0] if reason_box else None
 
     async def drain_reports(self, aap: spike.Aap) -> None:
@@ -435,6 +489,7 @@ class Bridge:
             self.device.on("advertisement", self.on_advertisement)
             self.device.on("connection", self.on_connection)
             adapter_check = asyncio.create_task(self.check_adapter())
+            claims = asyncio.create_task(self.serve_claims())
             if self.irk is None:
                 print(f"[{ts()}] no proximity keys yet: will connect on a timer until the AirPods hand them over")
                 self.wake.set()  # try once at start
@@ -443,6 +498,8 @@ class Bridge:
             while not self.stop.is_set():
                 await self.device.start_scanning(active=False, filter_duplicates=False)
                 timeout = NO_KEYS_RETRY_S if self.irk is None else None
+                if self.claiming():  # keep paging until they answer or the claim runs out
+                    timeout = max(0.0, self.last_attempt + RETRY_S - time.monotonic())
                 waiters = [asyncio.create_task(self.wake.wait()), asyncio.create_task(self.stop.wait())]
                 await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
                 for w in waiters:
@@ -462,6 +519,7 @@ class Bridge:
                 else:
                     print(f"[{ts()}] AirPods disconnected (reason 0x{reason:02x}): will reconnect when worn")
             adapter_check.cancel()
+            claims.cancel()
             await self.device.stop_scanning()
 
     def close(self) -> None:
@@ -510,11 +568,36 @@ async def main_async(address: str | None = None) -> None:
         print(f"[{ts()}] bye")
 
 
+async def claim() -> int:
+    """--claim: asks the running bridge to connect the AirPods now and prints what it answers."""
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", CLAIM_PORT)
+    except OSError:
+        print("the bridge is not running (or is restarting): try again in a few seconds")
+        return 2
+    writer.write(b"claim\n")
+    await writer.drain()
+    last = ""
+    try:
+        while line := (await asyncio.wait_for(reader.readline(), CLAIM_S + 30)).decode().strip():
+            print(line)
+            last = line
+    except (OSError, TimeoutError):
+        print("no answer from the bridge")
+        return 1
+    finally:
+        writer.close()
+    return 0 if last.startswith(("connected", "already connected")) else 1
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("address", nargs="?", help="AirPods address (default: the paired one in spike-keys.json)")
+    parser.add_argument("--claim", action="store_true", help="ask the running bridge to connect the AirPods now")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
+    if args.claim:
+        raise SystemExit(asyncio.run(claim()))
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING)
     if sys.platform == "win32":
         backend.raise_priority()

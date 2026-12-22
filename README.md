@@ -151,6 +151,16 @@ emparejar otra vez: un emparejamiento nuevo del mismo adaptador invalida la clav
 - **Con el iPhone:** si eliges los AirPods en el iPhone mientras los llevas puestos, el puente no los
   reclama hasta que vuelvan al estuche. Para recuperarlos en el PC, guárdalos y vuelve a sacarlos:
   durante 15 s tras salir del estuche, el puente los reclama aunque otro dispositivo lo intente.
+- **Forzar la conexión:** para traerlos al PC sin pasar por el estuche (por ejemplo, desde el
+  iPhone), con el puente en marcha:
+
+  ```bash
+  .venv/bin/python airpods_bridge.py --claim        # Linux
+  .venv\Scripts\python airpods_bridge.py --claim    # Windows
+  ```
+
+  Lo intenta durante 30 s y responde si se han conectado. Necesita que estén fuera del estuche y
+  cerca. Escucha solo en este equipo (127.0.0.1, puerto 47811; otro con `PODS_CLAIM_PORT`).
 - **Fuera de alcance:** si se pierde el enlace, el puente se reconecta en cuanto vuelvan a estar
   puestos y libres.
 - **Si el puente se cae** con los AirPods puestos (USB atascado, fallo), al volver los recupera aunque
