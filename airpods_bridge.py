@@ -75,6 +75,9 @@ RESUME_S = 30  # after an abrupt restart, take back the AirPods the bridge had t
 RESUME_IDLE_S = 300  # ...and for this long, if they only show an idle link (likely the dead bridge's)
 STATE_SAVE_S = 2  # while connected, note it this often (for the resume above)
 AAP_SETTLE_S = 0.5  # after the AAP handshake, before opening A2DP
+SWAP_WINDOW_S = 10  # the worn bud becomes primary within this long after the primary is taken out
+SWAP_SETTLE_S = 1.0  # then wait this long before restarting the audio stream
+EAR_IN = 0x00
 CLAIM_PORT = int(os.environ.get("PODS_CLAIM_PORT", "47811"))  # --claim talks to the bridge here (localhost)
 CLAIM_S = 30  # --claim keeps trying to connect for this long
 
@@ -323,6 +326,7 @@ class Bridge:
                 skip=self.radio_jammed,
             )
             tasks.append(asyncio.create_task(self.keep_mic_running(aap)))
+            tasks.append(asyncio.create_task(self.restart_audio_on_swap(aap, stream, conn)))
             tasks.append(asyncio.create_task(VolumeSync(self.speaker).run(conn)))
             tasks.append(asyncio.create_task(self.watch_health()))
             tasks.append(asyncio.create_task(self.remember_connected()))
@@ -467,6 +471,39 @@ class Bridge:
                 continue
             print(f"[{ts()}] {why}: exiting so the bridge restarts", flush=True)
             os._exit(3)  # a clean shutdown could hang on the stuck USB transfers
+
+    async def restart_audio_on_swap(self, aap: spike.Aap, stream, conn) -> None:
+        """Taking out the primary bud (the one linked to us) hands its role to the other one, and
+        the bud left in the ear then stays silent although the link and the stream carry on
+        (seen on 22-12: audio back only after reconnecting). Restart the stream (A2DP suspend +
+        start) when that happens; if that fails, drop the link so the bridge reconnects."""
+        primary_out_at: float | None = None
+        last = aap.ear
+        while True:
+            await asyncio.sleep(0.25)
+            ear = aap.ear
+            if ear == last:
+                continue
+            (was_p, was_s), (now_p, now_s) = last, ear
+            last = ear
+            now = time.monotonic()
+            if was_p == EAR_IN and now_p != EAR_IN and was_s == EAR_IN:
+                primary_out_at = now  # the primary left the ear while the other one is worn
+            elif now_p == EAR_IN and primary_out_at is not None:
+                swapped = now - primary_out_at < SWAP_WINDOW_S
+                primary_out_at = None
+                if not swapped:
+                    continue
+                await asyncio.sleep(SWAP_SETTLE_S)
+                print(f"[{ts()}] the other bud took over: restarting the audio stream")
+                try:
+                    await asyncio.wait_for(stream.stop(), 3)
+                    await asyncio.wait_for(stream.start(), 3)
+                    print(f"[{ts()}] audio stream restarted")
+                except Exception as error:  # noqa: BLE001
+                    print(f"[{ts()}] could not restart the audio stream ({error!r}): reconnecting")
+                    await conn.disconnect()
+                    return
 
     async def keep_mic_running(self, aap: spike.Aap) -> None:
         # START the uplink, and START again if audio stalls while a bud is worn (Pods does the same).

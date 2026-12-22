@@ -309,11 +309,17 @@ class PacedPump(MediaPacketPump):
     lost packet and the stream stays on time. Deciding at send time keeps the pacing: a packet is
     never dropped before its time (dropping in the generator once ran it minutes ahead)."""
 
-    def __init__(self, packets, skip=None) -> None:
-        super().__init__(packets)
+    def __init__(self, make_packets, skip=None) -> None:
+        # make_packets() builds a fresh packet generator: a stopped stream can be started again
+        # (A2DP suspend + start), and a generator cancelled by stop() cannot be resumed.
+        super().__init__(None)
+        self.make_packets = make_packets
         self.skip = skip
 
     async def start(self, rtp_channel) -> None:
+        self.packets = self.make_packets()
+        self.completed.clear()
+
         async def pump_packets():
             start_time = start_timestamp = None
             try:
@@ -395,8 +401,11 @@ async def start_a2dp(conn, play: str, seconds: float, pcm_factory=None, skip=Non
     delay_reporting = any(
         c.service_category == AVDTP_DELAY_REPORTING_SERVICE_CATEGORY for c in sink.capabilities
     )
-    chunks = pcm_factory(rate, encoder.codesize) if pcm_factory else pcm_source(play, rate, seconds)
-    pump = PacedPump(sbc_packets(encoder, chunks, protocol.l2cap_channel.peer_mtu), skip)
+    def make_packets():
+        chunks = pcm_factory(rate, encoder.codesize) if pcm_factory else pcm_source(play, rate, seconds)
+        return sbc_packets(encoder, chunks, protocol.l2cap_channel.peer_mtu)
+
+    pump = PacedPump(make_packets, skip)
     source = protocol.add_source(caps, pump, delay_reporting)
     stream = await protocol.create_stream(source, sink)
     await stream.start()
