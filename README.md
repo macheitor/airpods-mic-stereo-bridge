@@ -140,6 +140,11 @@ emparejar otra vez: un emparejamiento nuevo del mismo adaptador invalida la clav
 - **Conectar:** ponte los AirPods. El puente se conecta en unos segundos (espera 1 s con un
   auricular puesto, para no reaccionar a anuncios sueltos). También acepta que sean los AirPods
   quienes llamen al último equipo que usaron.
+- **Micrófono bajo demanda:** los AirPods solo captan mientras alguna app graba del micrófono del
+  puente. Se apaga 5 s después de que la última lo suelte y, si suena algo, en la primera pausa de
+  al menos 1 s: al apagarlo hay que reiniciar el sonido (0,4 s) para que no se quede mudo uno de los
+  auriculares. Así gastan menos batería. A cambio, al empezar a grabar hay algo más de medio segundo
+  de silencio. `PODS_MIC_ALWAYS=1` lo deja siempre encendido.
 - **Elegir los dispositivos:** en Linux, "AirPods (UB500)" y "AirPods (UB500) Micrófono" solo existen
   mientras están conectados. En Windows, la salida S/PDIF y "CABLE Output" pasan a ser los
   predeterminados.

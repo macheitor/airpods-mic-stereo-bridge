@@ -12,6 +12,7 @@ import pathlib
 import queue
 import subprocess
 import threading
+import time
 
 import numpy as np
 
@@ -94,6 +95,9 @@ def media_key(name: str) -> None:
             print(f"stem presses: cannot reach the media player over D-Bus ({last_error!r})")
 
 
+AUDIBLE = 0.001  # samples below this (-60 dBFS) count as silence
+
+
 class LivePcm:
     """Jitter buffer between the virtual speaker (pw-record) and the A2DP encoder.
 
@@ -113,6 +117,7 @@ class LivePcm:
         # PipeWire scales what we capture by the speaker volume (cubic). The volume is sent to the
         # AirPods instead (AVRCP), so we undo PipeWire's gain here: capture float, divide, convert.
         self.compensation = 1.0
+        self.last_sound = float("-inf")
         self._pending = b""
         cmd = [
             "pw-record",
@@ -135,12 +140,18 @@ class LivePcm:
         # Above 100% PipeWire boosts digitally; keep that boost, undo only the attenuation.
         self.compensation = 0.0 if gain < 1e-6 else 1.0 / min(gain, 1.0)
 
+    def silent_for(self) -> float:
+        """Seconds since something audible last played (above -60 dBFS)."""
+        return time.monotonic() - self.last_sound
+
     def _reader(self) -> None:
         while raw := self.proc.stdout.read1(8192):
             raw = self._pending + raw
             usable = len(raw) - len(raw) % 8  # whole stereo f32 frames
             self._pending = raw[usable:]
             samples = np.frombuffer(raw[:usable], dtype=np.float32) * self.compensation
+            if samples.size and np.abs(samples).max() > AUDIBLE:
+                self.last_sound = time.monotonic()
             chunk = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
             with self.lock:
                 self.buf += chunk
@@ -172,6 +183,31 @@ class LivePcm:
 
     def close(self) -> None:
         self.proc.terminate()
+
+
+def mic_in_use(listing: str | None = None) -> bool | None:
+    """True while some app is linked to the virtual microphone. None: could not tell.
+
+    `pw-link -l` prints each port and, indented below it, what it is linked to:
+        airpods_ub500_mic:capture_MONO
+          |-> firefox:input_MONO
+    Any link counts, whatever its state: it may only become active once audio flows.
+    """
+    if listing is None:
+        try:
+            done = subprocess.run(["pw-link", "-l"], capture_output=True, text=True, timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if done.returncode != 0:
+            return None
+        listing = done.stdout
+    ours = False
+    for line in listing.splitlines():
+        if not line[:1].isspace():
+            ours = line.startswith(MIC_NAME + ":")
+        elif ours and "|->" in line:
+            return True
+    return False
 
 
 class LiveMic:

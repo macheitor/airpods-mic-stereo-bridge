@@ -81,6 +81,13 @@ EAR_IN = 0x00
 INCOMING_ENCRYPT_WAIT_S = 3  # when the AirPods call us, give them this long to encrypt the link themselves
 COLLISION_ERRORS = (0x23, 0x2A)  # LMP error transaction collision / different transaction collision
 CLAIM_PORT = int(os.environ.get("PODS_CLAIM_PORT", "47811"))  # --claim talks to the bridge here (localhost)
+MIC_ALWAYS = os.environ.get("PODS_MIC_ALWAYS", "0") == "1"  # keep the mic on even if no app uses it
+MIC_POLL_S = 0.2  # how often to check whether an app is using the microphone
+MIC_OFF_DELAY_S = 5  # turn it off this long after the last app lets go of it
+MIC_OFF_SILENCE_S = 1.0  # ...and once nothing has played for this long (turning it off cuts the sound)
+MIC_OFF_SETTLE_S = 0.5  # after turning it off, wait this long before restarting the audio stream
+MIC_STALL_S = 1.5  # no mic audio for this long while wanted: ask for it again...
+MIC_RESTART_S = 2.5  # ...at most this often
 CLAIM_S = 30  # --claim keeps trying to connect for this long
 
 
@@ -125,6 +132,7 @@ class Bridge:
         self.resume_until = 0.0  # claim like fresh from the case until then
         self.resume_idle_until = 0.0  # claim from an idle link (no audio) until then
         self.claim_until = 0.0  # --claim: connect now, whatever the AirPods are doing, until then
+        self.audio_restart = asyncio.Lock()
         self.ready = asyncio.Event()  # set while connected with audio running
         self.resume_window()
 
@@ -326,7 +334,7 @@ class Bridge:
                 pcm_factory=lambda rate, size: self.speaker.chunks(size),
                 skip=self.radio_jammed,
             )
-            tasks.append(asyncio.create_task(self.keep_mic_running(aap)))
+            tasks.append(asyncio.create_task(self.run_mic_on_demand(aap, stream, conn)))
             tasks.append(asyncio.create_task(self.restart_audio_on_swap(aap, stream, conn)))
             tasks.append(asyncio.create_task(VolumeSync(self.speaker).run(conn)))
             tasks.append(asyncio.create_task(self.watch_health()))
@@ -523,30 +531,68 @@ class Bridge:
                     continue
                 await asyncio.sleep(SWAP_SETTLE_S)
                 print(f"[{ts()}] the other bud took over: restarting the audio stream")
-                began = time.monotonic()
-                try:
-                    await asyncio.wait_for(stream.stop(), 3)
-                    await asyncio.wait_for(stream.start(), 3)
-                    took = (time.monotonic() - primary_seen_at) * 1000
-                    print(f"[{ts()}] audio stream restarted ({(time.monotonic() - began) * 1000:.0f} ms;"
-                          f" {took:.0f} ms after the hand-over)")
-                except Exception as error:  # noqa: BLE001
-                    print(f"[{ts()}] could not restart the audio stream ({error!r}): reconnecting")
-                    await conn.disconnect()
+                if not await self.restart_audio(stream, conn):
                     return
+                print(f"[{ts()}] audio back {(time.monotonic() - primary_seen_at) * 1000:.0f} ms after the hand-over")
 
-    async def keep_mic_running(self, aap: spike.Aap) -> None:
-        # START the uplink, and START again if audio stalls while a bud is worn (Pods does the same).
+    async def restart_audio(self, stream, conn) -> bool:
+        """A2DP suspend + start, so the AirPods share the sound between both buds again. If that
+        fails, drops the link (the bridge reconnects) and returns False."""
+        async with self.audio_restart:  # a bud hand-over and the mic going off can coincide
+            began = time.monotonic()
+            try:
+                await asyncio.wait_for(stream.stop(), 3)
+                await asyncio.wait_for(stream.start(), 3)
+            except Exception as error:  # noqa: BLE001
+                print(f"[{ts()}] could not restart the audio stream ({error!r}): reconnecting")
+                await conn.disconnect()
+                return False
+            print(f"[{ts()}] audio stream restarted ({(time.monotonic() - began) * 1000:.0f} ms)")
+            return True
+
+    async def run_mic_on_demand(self, aap: spike.Aap, stream, conn) -> None:
+        """Turns the AirPods' microphone on while an app records from ours, and off after that
+        (battery, and nobody expects an open mic). While on, asks again if the audio stalls.
+
+        Turning it off leaves the secondary bud silent (seen on 23-12 with either bud as the
+        secondary; it came back on turning the mic on), so the audio stream is restarted then.
+        That cuts the sound for ~0.4 s, so it waits for a silence (a pause, the gap between songs)."""
+        on = False
+        last_used = float("-inf")
+        started = 0.0
+        heard = True  # audio arrived since the last switch-on
+        waiting = False  # nobody uses it, but something is playing
         while True:
-            if not aap.last_audio or time.monotonic() - aap.last_audio > 1.5:
-                aap.uplink_running.clear()
+            used = MIC_ALWAYS or await asyncio.to_thread(backend.mic_in_use)
+            now = time.monotonic()
+            if used is None or used:  # None: cannot tell, so better on than a dead microphone
+                last_used = now
+            wanted = now - last_used < MIC_OFF_DELAY_S
+            if on and not wanted and self.speaker.silent_for() < MIC_OFF_SILENCE_S:
+                if not waiting:
+                    print(f"[{ts()}] microphone not used any more: off at the next silence")
+                wanted = waiting = True
+            else:
+                waiting = False
+            if wanted and not on:
+                print(f"[{ts()}] microphone on" + ("" if used else " (cannot tell whether an app uses it)"))
+                on, heard, started = True, False, now
                 aap.send(spike.UPLINK_START)
-                try:
-                    await asyncio.wait_for(aap.uplink_running.wait(), 1.5)
-                except TimeoutError:
-                    pass
-                await asyncio.sleep(1.0)
-            await asyncio.sleep(0.5)
+            elif on and not wanted:
+                print(f"[{ts()}] microphone off: no app is using it")
+                on = False
+                aap.send(spike.UPLINK_STOP)
+                await asyncio.sleep(MIC_OFF_SETTLE_S)
+                if not await self.restart_audio(stream, conn):
+                    return
+            elif on:
+                if not heard and aap.last_audio > started:
+                    heard = True
+                    print(f"[{ts()}] microphone: first audio after {(aap.last_audio - started) * 1000:.0f} ms")
+                if now - max(aap.last_audio, started) > MIC_STALL_S and now - started > MIC_RESTART_S:
+                    started = now
+                    aap.send(spike.UPLINK_START)
+            await asyncio.sleep(MIC_POLL_S)
 
     # ---- main loop ------------------------------------------------------------------------------------
     async def run(self) -> None:

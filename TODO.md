@@ -12,14 +12,34 @@ Por orden:
    GitHub. Mirar las órdenes de control (opcode 0x09 + identificador del ajuste) relacionadas con
    el micrófono, el aislamiento de voz o el modo de llamada, y los parámetros de la orden que
    arranca el micrófono (0x58): alguno podría elegir el modo de procesado (Siri frente a llamada).
-2. **Capturar el tráfico iPhone ↔ AirPods durante una llamada:** perfil de registro Bluetooth de
-   Apple en el iPhone + sysdiagnose, y leerlo con PacketLogger en un Mac.
+2. **Capturar el tráfico iPhone ↔ AirPods durante una llamada:** ver "Captura con el iPhone".
 3. **Probar órdenes y medir:** enviar variantes desde el puente y grabar 10 s con alguien hablando
    cerca después de cada una; comparar cuánta voz ajena se cuela. Restablecer los AirPods desde el
    iPhone si algo queda raro.
 
+## Captura con el iPhone
+
+Sirve para las dos cosas: qué orden activa el aislamiento de voz y cómo apaga el iPhone el micrófono
+sin que se calle un auricular. Los nombres de los menús pueden variar según la versión de iOS.
+
+1. En el iPhone, abrir en Safari <https://developer.apple.com/bug-reporting/profiles-and-logs>,
+   iniciar sesión, descargar el perfil **Bluetooth** para iOS, instalarlo en Ajustes → General →
+   VPN y gestión de dispositivos, y reiniciar el iPhone.
+2. Conectar los AirPods al iPhone y poner música.
+3. Hacer una llamada corta y colgar, **anotando la hora con segundos** en que empieza y en que
+   termina. Dejar sonar la música unos segundos más.
+4. Pulsar a la vez los dos botones de volumen y el lateral durante 1 o 2 s. Unos 10 minutos después
+   aparece `sysdiagnose_...` en Ajustes → Privacidad y seguridad → Análisis y mejoras → Datos de
+   análisis.
+5. Pasarlo directamente al PC, **fuera del repositorio**: contiene datos personales del teléfono.
+   Borrar el perfil al terminar.
+6. Buscar las órdenes AAP (PSM 0x1001) alrededor de esas horas, sobre todo las 0x58 y 0x09. Lo normal
+   es abrirlo con PacketLogger en un Mac; falta ver cuánto se puede leer desde Windows o Linux.
+
 ## Otras mejoras
 
+- Apagar el micrófono (orden 0x58) sin que se calle el auricular secundario: ahora hay que reiniciar
+  el sonido (0,4 s de corte), y por eso se espera a un silencio. Buscar qué orden usa el iPhone (ver "Captura con el iPhone").
 - Lanzador y atajo de teclado para `--claim` (Linux: entrada en el menú de Cinnamon; Windows:
   acceso directo en el menú Inicio).
 - Registro más limpio: con un auricular en el estuche y otro fuera, cada uno anuncia su propio

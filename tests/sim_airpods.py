@@ -45,6 +45,8 @@ if hasattr(ab, "RESUME_IDLE_S"):
     ab.RESUME_IDLE_S *= SCALE
 if hasattr(ab, "AAP_SETTLE_S"):
     ab.AAP_SETTLE_S *= SCALE
+for name in ("MIC_POLL_S", "MIC_OFF_DELAY_S", "MIC_OFF_SETTLE_S", "MIC_STALL_S", "MIC_RESTART_S"):
+    setattr(ab, name, getattr(ab, name) * SCALE)
 if hasattr(ab, "INCOMING_ENCRYPT_WAIT_S"):
     ab.INCOMING_ENCRYPT_WAIT_S *= SCALE
 
@@ -83,6 +85,11 @@ class AirPods:
         self._tick = 0
         self.adapter_dead = False  # the bridge process died: its adapter sends nothing any more
         self.drop_during_setup = 0
+        self.app_records: bool | None = False  # an app on the PC uses the microphone (None: unknown)
+        self.mic_orders: list[str] = []  # what the bridge asked for: on / off
+        self.audio_restarts = 0
+        self.restart_fails = 0  # refuse this many restarts of the audio stream
+        self.mic_deaf = 0  # ignore this many "on" orders (audio stalls)
 
     # -- what the user does
     def put(self, lid: bool | None = None, **buds: str) -> None:
@@ -286,6 +293,7 @@ class FakeAap:
         self.queue: asyncio.Queue = asyncio.Queue()
         self.capture = None
         self.last_audio = 0.0
+        self.audio: asyncio.Task | None = None
         self.uplink_running = asyncio.Event()
 
     @property
@@ -297,24 +305,49 @@ class FakeAap:
 
     def send(self, pdu: bytes) -> None:
         if pdu == spike.UPLINK_START:
+            self.pods.mic_orders.append("on")
+            if self.pods.mic_deaf:
+                self.pods.mic_deaf -= 1
+                return
+            if self.audio is None:
+                self.audio = asyncio.create_task(self._talk())
+        elif pdu == spike.UPLINK_STOP:
+            self.pods.mic_orders.append("off")
+            if self.audio:
+                self.audio.cancel()
+                self.audio = None
+
+    async def _talk(self) -> None:
+        while self.pods.host == "bridge":
+            await asyncio.sleep(0.01)
             self.last_audio = time.monotonic()
-            self.uplink_running.set()
 
 
-class FakeStream:
+class FakePump:
     async def stop(self) -> None:
         pass
 
 
-class FakePump(FakeStream):
-    pass
+class FakeStream(FakePump):
+    def __init__(self, pods) -> None:
+        self.pods = pods
+
+    async def start(self) -> None:
+        if self.pods.restart_fails:
+            self.pods.restart_fails -= 1
+            raise ConnectionError("suspend refused")
+        self.pods.audio_restarts += 1
 
 
 class FakeAudio:  # LivePcm / LiveMic
     underruns = dropped_ms = dropped = 0
+    playing = False  # something audible is playing on the PC
 
     def __init__(self, *args, **kwargs) -> None:
         pass
+
+    def silent_for(self) -> float:
+        return 0.0 if FakeAudio.playing else float("inf")
 
     def close(self) -> None:
         pass
@@ -359,7 +392,7 @@ class World:
             return FakeConn(pods)
 
         async def start_a2dp(conn, play, seconds, pcm_factory=None, skip=None):
-            return FakeStream(), FakePump()
+            return FakeStream(pods), FakePump()
 
         spike.HERE = self.workdir
         spike.open_transport = open_transport
@@ -369,6 +402,7 @@ class World:
         spike.Aap = lambda channel: FakeAap(pods)
         ab.LivePcm = ab.LiveMic = FakeAudio
         ab.VolumeSync = FakeVolumeSync
+        ab.backend.mic_in_use = lambda: pods.app_records
         ab.volume.sdp_records = lambda handle: {}
         self.bridge = ab.Bridge(ADDRESS)
         with contextlib.redirect_stdout(self.log):
@@ -773,6 +807,69 @@ async def s_phone_idle_without_crash(pods: AirPods, world: World) -> None:
     expect(pods.host == "phone", "phone holds them (idle), no recent crash: leave them alone (current policy)")
 
 
+async def s_mic_on_demand(pods: AirPods, world: World) -> None:
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(10)
+    expect(connected(pods) and pods.mic_orders == [], f"no app records: the mic stays off ({pods.mic_orders})")
+    pods.app_records = True
+    await wait(3)
+    expect(pods.mic_orders == ["on"], f"an app records: on, asked once ({pods.mic_orders})")
+    pods.app_records = False
+    await wait(2)
+    pods.app_records = True  # e.g. the app reopens the mic between two calls
+    await wait(8)
+    expect(pods.mic_orders == ["on"], f"a short pause must not switch it off ({pods.mic_orders})")
+    pods.app_records = False
+    await wait(8)
+    expect(pods.mic_orders == ["on", "off"], f"the app is done: off ({pods.mic_orders})")
+    expect(pods.audio_restarts == 1, f"mic off: restart the sound, or a bud stays silent ({pods.audio_restarts})")
+    pods.app_records = True
+    await wait(3)
+    expect(pods.mic_orders == ["on", "off", "on"], f"used again: on again ({pods.mic_orders})")
+
+
+async def s_mic_off_waits_for_silence(pods: AirPods, world: World) -> None:
+    FakeAudio.playing = True
+    try:
+        pods.app_records = True
+        pods.put(lid=True, L="ear", R="ear")
+        await wait(10)
+        pods.app_records = False
+        await wait(20)
+        expect(pods.mic_orders == ["on"], f"music playing: do not cut it ({pods.mic_orders})")
+        expect(pods.audio_restarts == 0, "music playing: no restart")
+        pods.app_records = True
+        await wait(3)
+        FakeAudio.playing = False
+        await wait(5)
+        expect(pods.mic_orders == ["on"], f"used again when the silence comes: stays on ({pods.mic_orders})")
+        pods.app_records = False
+        await wait(8)
+        expect(pods.mic_orders == ["on", "off"], f"silence: off ({pods.mic_orders})")
+        expect(pods.audio_restarts == 1, "and the sound restarted")
+    finally:
+        FakeAudio.playing = False
+
+
+async def s_mic_off_restart_fails(pods: AirPods, world: World) -> None:
+    pods.restart_fails = 1
+    pods.app_records = True
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(10)
+    pods.app_records = False
+    await wait(20)
+    expect(pods.restart_fails == 0, "the restart was tried")
+    expect(connected(pods), "the sound could not restart: reconnected")
+
+
+async def s_mic_stall_and_unknown(pods: AirPods, world: World) -> None:
+    pods.app_records = None  # the system cannot say: keep the mic on rather than dead
+    pods.mic_deaf = 2
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(15)
+    expect(pods.mic_orders == ["on"] * 3, f"no audio after asking: asks again, and stops once it flows ({pods.mic_orders})")
+
+
 SCENARIOS = [
     ("in the case, lid open, in the hand: no connection", s_case_lid_hand, {}),
     ("wear one bud, then the other", s_wear_one_then_other, {}),
@@ -801,6 +898,10 @@ SCENARIOS = [
     ("leftover (ghost) link after a crash", s_ghost_link_after_crash, {}),
     ("music on the phone after a crash", s_phone_playing_after_crash, {"phone": True}),
     ("phone idle, no crash", s_phone_idle_without_crash, {"phone": True}),
+    ("microphone only while an app records", s_mic_on_demand, {}),
+    ("microphone off waits for a silence", s_mic_off_waits_for_silence, {}),
+    ("microphone off, the sound cannot restart", s_mic_off_restart_fails, {}),
+    ("microphone stalls, or usage unknown", s_mic_stall_and_unknown, {}),
 ]
 
 

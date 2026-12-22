@@ -31,6 +31,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import warnings
 
 # soundcard and comtypes must agree on the COM threading model (multithreaded), or importing the
@@ -272,6 +273,9 @@ class JitterBuffer:
 
 
 # ---- speaker: loopback of the speaker output -> A2DP ----------------------------------------------
+AUDIBLE = 0.001  # samples below this (-60 dBFS) count as silence
+
+
 class LivePcm:
     """Records the speaker output by loopback and hands 16-bit stereo PCM to the A2DP encoder."""
 
@@ -286,6 +290,7 @@ class LivePcm:
         # Loopback records after the output's volume slider (measured: exactly the dB Windows
         # reports). The volume is sent to the AirPods instead (AVRCP), so we undo it here.
         self.compensation = 1.0
+        self.last_sound = float("-inf")
         self.loopback = soundcard.get_microphone(found[0], include_loopback=True)
         self.stopping = threading.Event()
         self.switch = DefaultSwitch(found[0], RENDER)
@@ -310,9 +315,15 @@ class LivePcm:
             with self.loopback.recorder(samplerate=self.rate, channels=2, blocksize=self.BLOCK) as rec:
                 while not self.stopping.is_set():
                     samples = rec.record(numframes=self.BLOCK).reshape(-1) * self.compensation
+                    if np.abs(samples).max() > AUDIBLE:
+                        self.last_sound = time.monotonic()
                     self.jitter.push((np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
         except Exception as error:  # noqa: BLE001 - endpoint removed, format change...
             print(f"speaker loopback stopped: {error!r}")
+
+    def silent_for(self) -> float:
+        """Seconds since something audible last played (above -60 dBFS)."""
+        return time.monotonic() - self.last_sound
 
     @property
     def underruns(self) -> int:
@@ -410,6 +421,31 @@ class LiveMic:
 
 
 # ---- system volume of the speaker output (Core Audio) ---------------------------------------------
+_mic_sessions = threading.local()  # COM interfaces belong to the thread that made them
+
+
+def mic_in_use() -> bool | None:
+    """True while some app is recording from the mic cable ("CABLE Output"). None: could not tell."""
+    from ctypes import POINTER, cast
+
+    from pycaw.pycaw import IAudioSessionManager2
+
+    manager = getattr(_mic_sessions, "manager", None)
+    try:
+        if manager is None:
+            found = _mic_endpoint(CAPTURE)
+            if not found:
+                return None
+            unknown = found[2]._dev.Activate(IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None)
+            manager = _mic_sessions.manager = cast(unknown, POINTER(IAudioSessionManager2))
+        sessions = manager.GetSessionEnumerator()
+        # AudioSessionStateActive = 1: a stream of that app is running (not just opened once)
+        return any(sessions.GetSession(i).GetState() == 1 for i in range(sessions.GetCount()))
+    except (comtypes.COMError, OSError):
+        _mic_sessions.manager = None  # endpoint went away: look it up again next time
+        return None
+
+
 class SystemVolume:
     """Reads and writes the speaker output's volume slider (same role as wpctl on Linux)."""
 
