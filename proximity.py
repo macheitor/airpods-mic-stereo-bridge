@@ -21,6 +21,7 @@ ADVERT_LEN = 27
 REQUEST_PROXIMITY_KEYS = bytes.fromhex("0400040030000500")
 KEYS_REPLY_PREFIX = bytes.fromhex("040004003100")
 
+LINK_IDLE = 0x04  # connected to some device, no audio
 CONNECTION = {0x00: "disconnected", 0x04: "idle", 0x05: "music", 0x06: "call", 0x07: "ringing", 0x09: "hanging up"}
 
 

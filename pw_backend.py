@@ -22,6 +22,24 @@ MIC_DESC = "AirPods (UB500) Micrófono"
 ELD2PCM = pathlib.Path(__file__).resolve().parent / "tools/eld2wav/target/release/eld2pcm"
 
 
+# ---- media keys (the AirPods' stem presses, via AVRCP) -------------------------------------------
+PLAYERCTL = {"play_pause": "play-pause", "next": "next", "previous": "previous", "stop": "stop"}
+_no_playerctl_said = False
+
+
+def media_key(name: str) -> None:
+    """Sends the command to the active media player over MPRIS (playerctl: apt install playerctl)."""
+    global _no_playerctl_said
+    try:
+        subprocess.run(["playerctl", PLAYERCTL[name]], capture_output=True, timeout=3)
+    except FileNotFoundError:
+        if not _no_playerctl_said:
+            _no_playerctl_said = True
+            print("stem presses need playerctl: sudo apt install playerctl")
+    except subprocess.TimeoutExpired:
+        pass
+
+
 class LivePcm:
     """Jitter buffer between the virtual speaker (pw-record) and the A2DP encoder.
 

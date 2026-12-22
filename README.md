@@ -29,7 +29,7 @@ Estado: funciona en Linux (PipeWire) y en Windows 11.
 
 1. Paquetes del sistema (Debian, Ubuntu, Mint):
    ```
-   sudo apt install git python3-venv libsbc1 pipewire-bin wireplumber
+   sudo apt install git python3-venv libsbc1 pipewire-bin wireplumber playerctl
    ```
    Rust con [rustup](https://rustup.rs): el `cargo` de los repositorios de Mint 22 es demasiado
    antiguo para este código (necesita la edición 2024).
@@ -137,7 +137,7 @@ emparejar otra vez: un emparejamiento nuevo del mismo adaptador invalida la clav
 
 ## Uso diario
 
-- **Conectar:** ponte los AirPods. El puente se conecta en unos segundos (espera 2 s con un
+- **Conectar:** ponte los AirPods. El puente se conecta en unos segundos (espera 1 s con un
   auricular puesto, para no reaccionar a anuncios sueltos). También acepta que sean los AirPods
   quienes llamen al último equipo que usaron.
 - **Elegir los dispositivos:** en Linux, "AirPods (UB500)" y "AirPods (UB500) Micrófono" solo existen
@@ -145,11 +145,16 @@ emparejar otra vez: un emparejamiento nuevo del mismo adaptador invalida la clav
   predeterminados.
 - **Volumen:** el deslizador del sistema mueve el volumen de los AirPods, y el gesto de volumen de
   los AirPods mueve el deslizador.
+- **Pulsar el tallo:** una pulsación es play/pausa, dos la siguiente pista y tres la anterior. En
+  Windows llegan como las teclas multimedia del teclado; en Linux, al reproductor activo por MPRIS
+  (`playerctl`).
 - **Con el iPhone:** si eliges los AirPods en el iPhone mientras los llevas puestos, el puente no los
   reclama hasta que vuelvan al estuche. Para recuperarlos en el PC, guárdalos y vuelve a sacarlos:
   durante 15 s tras salir del estuche, el puente los reclama aunque otro dispositivo lo intente.
 - **Fuera de alcance:** si se pierde el enlace, el puente se reconecta en cuanto vuelvan a estar
   puestos y libres.
+- **Si el puente se cae** con los AirPods puestos (USB atascado, fallo), al volver los recupera aunque
+  otro dispositivo los haya cogido en esos 30 s, o en 5 min si solo los tiene conectados sin sonido.
 
 ## Problemas frecuentes
 

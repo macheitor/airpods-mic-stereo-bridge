@@ -41,6 +41,8 @@ if hasattr(ab, "RESUME_S"):
     ab.RESUME_S *= SCALE
 if hasattr(ab, "STATE_SAVE_S"):
     ab.STATE_SAVE_S *= SCALE
+if hasattr(ab, "RESUME_IDLE_S"):
+    ab.RESUME_IDLE_S *= SCALE
 if hasattr(ab, "AAP_SETTLE_S"):
     ab.AAP_SETTLE_S *= SCALE
 
@@ -70,6 +72,8 @@ class AirPods:
         self.host: str | None = None  # None | "bridge" | "phone"
         self.last_host = "phone"
         self.phone_nearby = False  # a phone that grabs them when it can (auto-connect)
+        self.phone_playing = False  # the phone plays audio on them (advert link=music)
+        self.ghost_for = 0.0  # after the bridge dies: they still believe they are linked to it
         self.advertiser = "alternate"  # which bud advertises: alternate | case | out
         self.bridge_device: FakeDevice | None = None
         self.conn: FakeConn | None = None
@@ -144,7 +148,8 @@ class AirPods:
         if self.buds[other] == "ear":
             status |= secondary_bit
         lid = 0x00 if self.lid_open else 0x08
-        connection = {None: 0x00, "bridge": 0x05, "phone": 0x04}[self.host]
+        connection = {None: 0x00, "bridge": 0x05, "ghost": 0x04,
+                      "phone": 0x05 if self.phone_playing else 0x04}[self.host]
         payload = bytearray(27)
         payload[0], payload[1], payload[2] = 0x07, 25, 0x01
         payload[3], payload[4] = 0x24, 0x20
@@ -158,6 +163,7 @@ class AirPods:
         self.pages += 1
         if not self.in_range or self.all_in_case_closed:
             return False
+        self.phone_playing = False
         self.host = self.last_host = "bridge"
         return True
 
@@ -380,7 +386,12 @@ class World:
             await self.task
         if self.pods.host == "bridge":  # the link dies with the adapter's USB session
             self.pods._drop_bridge(0x08)
-            if self.pods.phone_nearby:  # and the phone grabs them meanwhile
+            if self.pods.ghost_for:  # they keep believing they are linked to the bridge for a while
+                self.pods.host = "ghost"
+                loop = asyncio.get_running_loop()
+                loop.call_later(self.pods.ghost_for * SCALE, lambda: setattr(self.pods, "host", None)
+                                if self.pods.host == "ghost" else None)
+            elif self.pods.phone_nearby:  # and the phone grabs them meanwhile
                 self.pods.host = self.pods.last_host = "phone"
         self.pods.adapter_dead = False
         if saved is not None:
@@ -722,6 +733,40 @@ async def s_restart_then_drop_during_setup(pods: AirPods, world: World) -> None:
     expect(connected(pods), "after a restart and a failed first reconnection: it takes them back")
 
 
+async def s_ghost_link_after_crash(pods: AirPods, world: World) -> None:
+    """The bridge dies; the AirPods keep advertising link=idle (a link to the dead bridge) for minutes."""
+    pods.ghost_for = 150
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(5)
+    pods.put(lid=False)
+    expect(connected(pods), "connected")
+    await world.restart(down_for=4.0)  # down longer than RESUME_S would allow on its own
+    await wait(45)  # past the 30 s resume window, ghost still there
+    expect(connected(pods), "a leftover link to the dead bridge (idle) must not keep it away")
+
+
+async def s_phone_playing_after_crash(pods: AirPods, world: World) -> None:
+    """The bridge died a while ago and you started music on the phone: leave it alone."""
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(5)
+    pods.put(lid=False)
+    await world.kill()  # the phone grabs them
+    pods.phone_playing = True
+    await asyncio.sleep(ab.RESUME_S + 0.5)  # restarts after the 30 s window
+    await world.start()
+    await wait(15)
+    expect(pods.host == "phone", "music on the phone after the window: the bridge must not take them")
+
+
+async def s_phone_idle_without_crash(pods: AirPods, world: World) -> None:
+    """No crash: the phone holds them idle (silent background link). Policy: leave them alone."""
+    pods.put(lid=True, L="hand", R="hand")
+    await wait(20)
+    pods.put(L="ear", R="ear")
+    await wait(10)
+    expect(pods.host == "phone", "phone holds them (idle), no recent crash: leave them alone (current policy)")
+
+
 SCENARIOS = [
     ("in the case, lid open, in the hand: no connection", s_case_lid_hand, {}),
     ("wear one bud, then the other", s_wear_one_then_other, {}),
@@ -747,6 +792,9 @@ SCENARIOS = [
     ("old resume note ignored", s_old_resume_ignored, {"phone": True}),
     ("link drops during setup", s_drop_during_setup, {}),
     ("restart, then the link drops during setup", s_restart_then_drop_during_setup, {"phone": True}),
+    ("leftover (ghost) link after a crash", s_ghost_link_after_crash, {}),
+    ("music on the phone after a crash", s_phone_playing_after_crash, {"phone": True}),
+    ("phone idle, no crash", s_phone_idle_without_crash, {"phone": True}),
 ]
 
 

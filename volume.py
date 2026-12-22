@@ -30,11 +30,34 @@ def ts() -> str:
 
 
 def sdp_records(handle: int) -> dict:
-    """AVRCP controller record (category 2: amplifier/volume), so the AirPods know we drive volume."""
-    record = avrcp.ControllerServiceSdpRecord(
-        handle, supported_features=avrcp.ControllerFeatures.CATEGORY_2
-    )
-    return {handle: record.to_service_attributes()}
+    """AVRCP records: controller (category 2: amplifier/volume), so the AirPods know we drive their
+    volume, and target (category 1: player), so they send us their stem presses (play/pause...)."""
+    controller = avrcp.ControllerServiceSdpRecord(handle, supported_features=avrcp.ControllerFeatures.CATEGORY_2)
+    target = avrcp.TargetServiceSdpRecord(handle + 1, supported_features=avrcp.TargetFeatures.CATEGORY_1)
+    return {handle: controller.to_service_attributes(), handle + 1: target.to_service_attributes()}
+
+
+KEYS = {
+    avc.PassThroughFrame.OperationId.PLAY: "play_pause",  # a toggle: the AirPods guess play or pause,
+    avc.PassThroughFrame.OperationId.PAUSE: "play_pause",  # the system knows which one is right
+    avc.PassThroughFrame.OperationId.FORWARD: "next",
+    avc.PassThroughFrame.OperationId.BACKWARD: "previous",
+    avc.PassThroughFrame.OperationId.STOP: "stop",
+}
+
+
+class StemKeys(avrcp.Delegate):
+    """The AirPods' stem presses (AVRCP pass-through) -> the system's media keys."""
+
+    def __init__(self, press) -> None:
+        super().__init__()
+        self.press = press  # callable(name): the backend's media_key
+
+    async def on_key_event(self, key, pressed: bool, data: bytes) -> None:
+        name = KEYS.get(key)
+        if name and pressed:  # act on the press; the release that follows is ignored
+            print(f"[{ts()}] AirPods stem: {name.replace('_', '/')}")
+            await asyncio.to_thread(self.press, name)
 
 
 class PwVolume:
@@ -75,8 +98,10 @@ class PwVolume:
 
 
 if sys.platform == "win32":
-    from win_backend import SystemVolume  # (slider, muted, dB) of the speaker cable
+    from win_backend import SystemVolume, media_key  # (slider, muted, dB) of the speaker cable
 else:
+    from pw_backend import media_key
+
     SystemVolume = PwVolume
 
 class VolumeSync:
@@ -131,7 +156,7 @@ class VolumeSync:
         """Runs for one connection. Without AVRCP the volume stays software-only (still works)."""
         poll = asyncio.create_task(self.poll_system())
         try:
-            protocol = avrcp.Protocol()
+            protocol = avrcp.Protocol(StemKeys(media_key))
             started = asyncio.Event()
             protocol.on(protocol.EVENT_START, started.set)
             await protocol.connect(conn)

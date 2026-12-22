@@ -67,6 +67,7 @@ ADAPTER_TIMEOUT_S = 2  # ...expecting an answer within this (it answers in milli
 ADAPTER_DEAD_S = 6  # ...and give up (exit, to be restarted) after this long without one
 STARTUP_GRACE_S = 10  # opening the adapter takes < 1 s (a few s when it loads its firmware)
 RESUME_S = 30  # after an abrupt restart, take back the AirPods the bridge had this recently
+RESUME_IDLE_S = 300  # ...and for this long, if they only show an idle link (likely the dead bridge's)
 STATE_SAVE_S = 2  # while connected, note it this often (for the resume above)
 AAP_SETTLE_S = 0.5  # after the AAP handshake, before opening A2DP
 
@@ -109,7 +110,9 @@ class Bridge:
         self.stale_dropped = 0  # A2DP packets not sent because the radio was jammed
         self.adapter_ok_at: float | None = None  # last time the adapter answered
         self.state_file = spike.HERE / "bridge-state.json"
-        self.resume_until = self.resume_window()  # claim like fresh from the case until then
+        self.resume_until = 0.0  # claim like fresh from the case until then
+        self.resume_idle_until = 0.0  # claim from an idle link (no audio) until then
+        self.resume_window()
 
     # ---- BLE proximity -> policy ---------------------------------------------------------------
     def on_advertisement(self, adv) -> None:
@@ -155,25 +158,35 @@ class Bridge:
         if self.connected or not self.armed or now - self.worn_since < WORN_DEBOUNCE_S:
             return
         fresh = now - self.last_in_case < FRESH_FROM_CASE_S or now < self.resume_until
+        if now < self.resume_idle_until and state.connection == proximity.LINK_IDLE:
+            fresh = True  # probably still the link to the bridge that died, not a device using them
         if state.connected_somewhere and not fresh:
             return  # worn and in use by another device: leave them alone
         if now - self.last_attempt >= RETRY_S:
             self.wake.set()
 
     # ---- resume after the bridge itself died -----------------------------------------------------
-    def resume_window(self) -> float:
+    def resume_window(self) -> None:
         """If the previous bridge process had the AirPods until moments ago and died without a clean
         disconnect (stuck USB, crash), take them back as if fresh from the case, even if the phone
-        grabbed them meanwhile: you never chose the phone."""
+        grabbed them meanwhile: you never chose the phone.
+
+        For longer, take them back too when their advert only shows an idle link (no music, no
+        call): after the bridge dies they can keep believing for minutes that they are linked to
+        it (seen on 22-12: link=idle for 2 min with nothing else connected).
+        """
         try:  # kept, not deleted: if this process dies too before reconnecting, the next still resumes
             saved = json.loads(self.state_file.read_text())
         except (OSError, ValueError):
-            return 0.0
+            return
         age = time.time() - float(saved.get("connected_at", 0))
-        if saved.get("address") != self.address or not 0 <= age < RESUME_S:
-            return 0.0
+        if saved.get("address") != self.address or not 0 <= age < RESUME_IDLE_S:
+            return
+        now = time.monotonic()
+        self.resume_idle_until = now + RESUME_IDLE_S - age
+        if age < RESUME_S:
+            self.resume_until = now + RESUME_S
         print(f"[{ts()}] the bridge had the AirPods {age:.0f} s ago: taking them back if you wear them")
-        return time.monotonic() + RESUME_S
 
     async def remember_connected(self) -> None:
         while True:

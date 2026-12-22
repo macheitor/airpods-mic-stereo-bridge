@@ -449,6 +449,21 @@ class SystemVolume:
             self.local.volume = None
 
 
+# ---- media keys (the AirPods' stem presses, via AVRCP) ---------------------------------------------
+MEDIA_KEYS = {"play_pause": 0xB3, "next": 0xB0, "previous": 0xB1, "stop": 0xB2}  # VK_MEDIA_*
+
+
+def media_key(name: str) -> None:
+    """Presses a media key, like a keyboard's: Windows hands it to the app playing (browser, Spotify...)."""
+    import ctypes
+
+    vk = MEDIA_KEYS[name]
+    user32 = ctypes.WinDLL("user32")
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 0x1, 0x2
+    user32.keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY, 0)
+    user32.keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
+
+
 def check() -> None:
     """Fails early, with a useful message, if something the backend needs is missing."""
     if not ELD2PCM.exists():
