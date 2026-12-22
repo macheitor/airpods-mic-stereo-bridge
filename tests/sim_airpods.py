@@ -45,6 +45,8 @@ if hasattr(ab, "RESUME_IDLE_S"):
     ab.RESUME_IDLE_S *= SCALE
 if hasattr(ab, "AAP_SETTLE_S"):
     ab.AAP_SETTLE_S *= SCALE
+if hasattr(ab, "INCOMING_ENCRYPT_WAIT_S"):
+    ab.INCOMING_ENCRYPT_WAIT_S *= SCALE
 
 ADVERT_EVERY = 0.02  # the AirPods advertise several times a second
 PAGE_TIME = 0.03
@@ -195,6 +197,8 @@ class FakeConn:
         self.peer_address = ADDRESS + "/P"
         self.handlers: dict[str, list] = {}
         self.up = True
+        self.authenticated = False
+        self.is_encrypted = False
         pods.conn = self
 
     def on(self, event, handler) -> None:
@@ -208,9 +212,11 @@ class FakeConn:
 
     async def authenticate(self) -> None:
         await asyncio.sleep(0.005)
+        self.authenticated = True
 
     async def encrypt(self) -> None:
         await asyncio.sleep(0.005)
+        self.is_encrypted = True
 
     async def disconnect(self) -> None:
         if self.pods.adapter_dead:

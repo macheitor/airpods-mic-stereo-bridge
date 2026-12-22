@@ -78,6 +78,8 @@ AAP_SETTLE_S = 0.5  # after the AAP handshake, before opening A2DP
 SWAP_WINDOW_S = 10  # the worn bud becomes primary within this long after the primary is taken out
 SWAP_SETTLE_S = 0.2  # then wait this long before restarting the audio stream
 EAR_IN = 0x00
+INCOMING_ENCRYPT_WAIT_S = 3  # when the AirPods call us, give them this long to encrypt the link themselves
+COLLISION_ERRORS = (0x23, 0x2A)  # LMP error transaction collision / different transaction collision
 CLAIM_PORT = int(os.environ.get("PODS_CLAIM_PORT", "47811"))  # --claim talks to the bridge here (localhost)
 CLAIM_S = 30  # --claim keeps trying to connect for this long
 
@@ -274,8 +276,7 @@ class Bridge:
         conn, self.incoming = self.incoming, None
         try:
             if conn is not None:
-                await conn.authenticate()
-                await conn.encrypt()
+                await self.secure_incoming(conn)
             else:
                 self.connecting = True
                 try:
@@ -369,6 +370,31 @@ class Bridge:
             self.connected = False
             self.ready.clear()
         return reason_box[0] if reason_box else None
+
+    async def secure_incoming(self, conn) -> None:
+        """The AirPods called us: they start authentication and encryption themselves. Starting it
+        from our side at the same moment collides (DIFFERENT_TRANSACTION_COLLISION) and the
+        connection was lost; so wait for theirs, and only then do it ourselves, retrying a
+        collision once instead of dropping the link."""
+        deadline = time.monotonic() + INCOMING_ENCRYPT_WAIT_S
+        while not conn.is_encrypted and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        if conn.is_encrypted:
+            print(f"[{ts()}] link encrypted by the AirPods")
+            return
+        for attempt in (1, 2):
+            try:
+                if not conn.authenticated:
+                    await conn.authenticate()
+                if not conn.is_encrypted:
+                    await conn.encrypt()
+                print(f"[{ts()}] link encrypted")
+                return
+            except hci.HCI_Error as error:
+                if attempt == 2 or error.error_code not in COLLISION_ERRORS:
+                    raise
+                print(f"[{ts()}] collided with the AirPods' own request: retrying")
+                await asyncio.sleep(0.3)
 
     async def drain_reports(self, aap: spike.Aap) -> None:
         while True:

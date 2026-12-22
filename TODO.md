@@ -29,3 +29,6 @@ Por orden:
 - El UB500 se queda unos segundos sin responder al abrir y cerrar el estuche varias veces
   (el puente se reinicia solo). Comprobar si lo causan las ráfagas de anuncios BLE.
 - Probar en la vida real el caso de alejarse hasta perder la señal y volver.
+- Al abrir la tapa para sacar el otro auricular, el que está puesto corta el enlace con el PC
+  (motivo 0x08) y vuelve a llamar al momento. Investigar si se evita dejando que los AirPods
+  dirijan el enlace (cambio de rol a maestro, como hace el iPhone) o con otro tiempo de supervisión.
