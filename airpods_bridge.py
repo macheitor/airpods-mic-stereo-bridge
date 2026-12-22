@@ -76,7 +76,7 @@ RESUME_IDLE_S = 300  # ...and for this long, if they only show an idle link (lik
 STATE_SAVE_S = 2  # while connected, note it this often (for the resume above)
 AAP_SETTLE_S = 0.5  # after the AAP handshake, before opening A2DP
 SWAP_WINDOW_S = 10  # the worn bud becomes primary within this long after the primary is taken out
-SWAP_SETTLE_S = 1.0  # then wait this long before restarting the audio stream
+SWAP_SETTLE_S = 0.2  # then wait this long before restarting the audio stream
 EAR_IN = 0x00
 CLAIM_PORT = int(os.environ.get("PODS_CLAIM_PORT", "47811"))  # --claim talks to the bridge here (localhost)
 CLAIM_S = 30  # --claim keeps trying to connect for this long
@@ -480,7 +480,7 @@ class Bridge:
         primary_out_at: float | None = None
         last = aap.ear
         while True:
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.05)
             ear = aap.ear
             if ear == last:
                 continue
@@ -491,15 +491,19 @@ class Bridge:
                 primary_out_at = now  # the primary left the ear while the other one is worn
             elif now_p == EAR_IN and primary_out_at is not None:
                 swapped = now - primary_out_at < SWAP_WINDOW_S
+                primary_seen_at = now
                 primary_out_at = None
                 if not swapped:
                     continue
                 await asyncio.sleep(SWAP_SETTLE_S)
                 print(f"[{ts()}] the other bud took over: restarting the audio stream")
+                began = time.monotonic()
                 try:
                     await asyncio.wait_for(stream.stop(), 3)
                     await asyncio.wait_for(stream.start(), 3)
-                    print(f"[{ts()}] audio stream restarted")
+                    took = (time.monotonic() - primary_seen_at) * 1000
+                    print(f"[{ts()}] audio stream restarted ({(time.monotonic() - began) * 1000:.0f} ms;"
+                          f" {took:.0f} ms after the hand-over)")
                 except Exception as error:  # noqa: BLE001
                     print(f"[{ts()}] could not restart the audio stream ({error!r}): reconnecting")
                     await conn.disconnect()
