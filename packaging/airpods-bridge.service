@@ -3,17 +3,18 @@ Description=AirPods bridge (UB500 + Bumble): high-quality mic and stereo without
 # Needs the user's PipeWire to create the virtual speaker and microphone.
 Wants=pipewire.service wireplumber.service pipewire-pulse.service
 After=pipewire.service wireplumber.service pipewire-pulse.service
+# Never give up restarting (the default limit stops after 5 starts in 10 s).
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 WorkingDirectory=%h/projects/pods
 ExecStart=%h/projects/pods/.venv/bin/python -u %h/projects/pods/airpods_bridge.py
-# If the UB500 is unplugged, stuck (the bridge exits) or the bridge fails, try again: after 2 s,
-# backing off up to 30 s while it keeps failing (adapter unplugged).
+# If the UB500 is unplugged, stuck (the bridge exits) or the bridge fails, try again after 3 s.
+# A fixed delay, not RestartSteps: systemd never resets that counter while the service keeps
+# running, so after a day of replugs every restart waited the maximum.
 Restart=always
-RestartSec=2
-RestartSteps=5
-RestartMaxDelaySec=30
+RestartSec=3
 
 [Install]
 # default.target, not graphical-session.target: Cinnamon never starts the latter.
