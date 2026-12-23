@@ -23,6 +23,9 @@ Without an address it uses the AirPods paired in spike-keys.json.
 
   .venv/bin/python airpods_bridge.py --claim
 asks the running bridge to connect the AirPods now, even if they are on the iPhone.
+  .venv/bin/python airpods_bridge.py --mic on|off|auto
+keeps the AirPods' microphone on, off, or on only while an app records (auto, the default) until
+the bridge restarts. --mic alone says how it is.
 Stop with Ctrl+C (or SIGTERM on Linux).
 """
 
@@ -81,7 +84,8 @@ EAR_IN = 0x00
 INCOMING_ENCRYPT_WAIT_S = 3  # when the AirPods call us, give them this long to encrypt the link themselves
 COLLISION_ERRORS = (0x23, 0x2A)  # LMP error transaction collision / different transaction collision
 CLAIM_PORT = int(os.environ.get("PODS_CLAIM_PORT", "47811"))  # --claim talks to the bridge here (localhost)
-MIC_ALWAYS = os.environ.get("PODS_MIC_ALWAYS", "0") == "1"  # keep the mic on even if no app uses it
+MIC_ALWAYS = os.environ.get("PODS_MIC_ALWAYS", "0") == "1"  # start in --mic on: on even if no app uses it
+MIC_MODES = {"on": "always on", "off": "always off", "auto": "on only while an app records"}
 MIC_POLL_S = 0.2  # how often to check whether an app is using the microphone
 MIC_OFF_DELAY_S = 5  # turn it off this long after the last app lets go of it
 MIC_OFF_SILENCE_S = 1.0  # ...and once nothing has played for this long (turning it off cuts the sound)
@@ -132,6 +136,8 @@ class Bridge:
         self.resume_until = 0.0  # claim like fresh from the case until then
         self.resume_idle_until = 0.0  # claim from an idle link (no audio) until then
         self.claim_until = 0.0  # --claim: connect now, whatever the AirPods are doing, until then
+        self.mic_mode = "on" if MIC_ALWAYS else "auto"  # --mic: on | off | auto
+        self.mic_on = False
         self.audio_restart = asyncio.Lock()
         self.ready = asyncio.Event()  # set while connected with audio running
         self.resume_window()
@@ -192,14 +198,16 @@ class Bridge:
         return time.monotonic() < self.claim_until
 
     async def serve_claims(self) -> None:
-        """Listens on localhost for --claim. The command waits for the answer: connected or not."""
+        """Listens on localhost for --claim and --mic, and answers the command."""
 
         async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             try:
                 request = (await asyncio.wait_for(reader.readline(), 5)).strip()
-                if request != b"claim":
+                if request.startswith(b"mic "):
+                    reply = self.set_mic_mode(request[4:].decode(errors="replace"))
+                elif request != b"claim":
                     return
-                if self.ready.is_set():
+                elif self.ready.is_set():
                     reply = "already connected to this PC"
                 else:
                     print(f"[{ts()}] claim requested: connecting to the AirPods now")
@@ -224,10 +232,25 @@ class Bridge:
         try:
             server = await asyncio.start_server(handle, "127.0.0.1", CLAIM_PORT)
         except OSError as error:
-            print(f"[{ts()}] --claim unavailable: cannot listen on port {CLAIM_PORT} ({error})")
+            print(f"[{ts()}] --claim and --mic unavailable: cannot listen on port {CLAIM_PORT} ({error})")
             return
         async with server:
             await server.serve_forever()
+
+    def set_mic_mode(self, mode: str) -> str:
+        """--mic: how the microphone works from now on ("status": only ask). Returns the answer."""
+        if mode in MIC_MODES:
+            if mode != self.mic_mode:
+                print(f"[{ts()}] microphone mode: {MIC_MODES[mode]}")
+            self.mic_mode = mode  # run_mic_on_demand applies it
+        elif mode != "status":
+            return f"unknown microphone mode: {mode}"
+        reply = f"microphone: {MIC_MODES[self.mic_mode]}"
+        if not self.ready.is_set():
+            return reply + " (the AirPods are not connected to this PC now)"
+        if mode == "status":
+            reply += f" (now {'on' if self.mic_on else 'off'})"
+        return reply
 
     # ---- resume after the bridge itself died -----------------------------------------------------
     def resume_window(self) -> None:
@@ -556,31 +579,42 @@ class Bridge:
 
         Turning it off leaves the secondary bud silent (seen on 23-12 with either bud as the
         secondary; it came back on turning the mic on), so the audio stream is restarted then.
-        That cuts the sound for ~0.4 s, so it waits for a silence (a pause, the gap between songs)."""
-        on = False
+        That cuts the sound for ~0.4 s, so it waits for a silence (a pause, the gap between songs).
+
+        --mic on / off overrides all this, without waiting."""
+        on = self.mic_on = False
+        missed = False  # an app records but the user keeps the microphone off
         last_used = float("-inf")
         started = 0.0
         heard = True  # audio arrived since the last switch-on
         waiting = False  # nobody uses it, but something is playing
         while True:
-            used = MIC_ALWAYS or await asyncio.to_thread(backend.mic_in_use)
+            used = await asyncio.to_thread(backend.mic_in_use)
+            mode = self.mic_mode
             now = time.monotonic()
             if used is None or used:  # None: cannot tell, so better on than a dead microphone
                 last_used = now
             wanted = now - last_used < MIC_OFF_DELAY_S
-            if on and not wanted and self.speaker.silent_for() < MIC_OFF_SILENCE_S:
+            if mode != "auto":
+                wanted, waiting = mode == "on", False
+            elif on and not wanted and self.speaker.silent_for() < MIC_OFF_SILENCE_S:
                 if not waiting:
                     print(f"[{ts()}] microphone not used any more: off at the next silence")
                 wanted = waiting = True
             else:
                 waiting = False
+            if mode == "off" and used and not missed:
+                print(f"[{ts()}] an app is recording, but the microphone is off: turn it on with --mic on or auto")
+            missed = mode == "off" and bool(used)
             if wanted and not on:
-                print(f"[{ts()}] microphone on" + ("" if used else " (cannot tell whether an app uses it)"))
+                why = " (--mic on)" if mode == "on" else "" if used else " (cannot tell whether an app uses it)"
+                print(f"[{ts()}] microphone on{why}")
                 on, heard, started = True, False, now
+                self.mic_on = True
                 aap.send(spike.UPLINK_START)
             elif on and not wanted:
-                print(f"[{ts()}] microphone off: no app is using it")
-                on = False
+                print(f"[{ts()}] microphone off: " + ("--mic off" if mode == "off" else "no app is using it"))
+                on = self.mic_on = False
                 aap.send(spike.UPLINK_STOP)
                 await asyncio.sleep(MIC_OFF_SETTLE_S)
                 if not await self.restart_audio(stream, conn):
@@ -681,14 +715,14 @@ async def main_async(address: str | None = None) -> None:
         print(f"[{ts()}] bye")
 
 
-async def claim() -> int:
-    """--claim: asks the running bridge to connect the AirPods now and prints what it answers."""
+async def ask_bridge(request: str) -> int:
+    """--claim, --mic: sends the request to the running bridge and prints what it answers."""
     try:
         reader, writer = await asyncio.open_connection("127.0.0.1", CLAIM_PORT)
     except OSError:
         print("the bridge is not running (or is restarting): try again in a few seconds")
         return 2
-    writer.write(b"claim\n")
+    writer.write(f"{request}\n".encode())
     await writer.drain()
     last = ""
     try:
@@ -700,17 +734,21 @@ async def claim() -> int:
         return 1
     finally:
         writer.close()
-    return 0 if last.startswith(("connected", "already connected")) else 1
+    return 0 if last.startswith(("connected", "already connected", "microphone:")) else 1
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("address", nargs="?", help="AirPods address (default: the paired one in spike-keys.json)")
     parser.add_argument("--claim", action="store_true", help="ask the running bridge to connect the AirPods now")
+    parser.add_argument("--mic", nargs="?", const="status", choices=[*MIC_MODES, "status"],
+                        help="the running bridge's microphone: always on, always off, or only while an app records")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
     if args.claim:
-        raise SystemExit(asyncio.run(claim()))
+        raise SystemExit(asyncio.run(ask_bridge("claim")))
+    if args.mic:
+        raise SystemExit(asyncio.run(ask_bridge(f"mic {args.mic}")))
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING)
     if sys.platform == "win32":
         backend.raise_priority()

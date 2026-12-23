@@ -25,11 +25,44 @@ Estado: funciona en Linux (PipeWire) y en Windows 11.
 - **Linux con PipeWire** (probado en Linux Mint 22) o **Windows 11**.
 - Python 3.12 y Rust 1.85 o posterior (para compilar el decodificador del micrófono).
 
+## Instalación rápida
+
+Un script por sistema prepara Python, compila lo necesario, comprueba el adaptador y el audio, y deja
+el puente arrancando con la sesión y el comando `airpods` instalado:
+
+```bash
+# Linux
+git clone https://github.com/macheitor/airpods-mic-stereo-bridge.git
+cd airpods-mic-stereo-bridge
+./install_linux.sh
+```
+
+```powershell
+# Windows
+git clone https://github.com/macheitor/airpods-mic-stereo-bridge.git
+cd airpods-mic-stereo-bridge
+powershell -ExecutionPolicy Bypass -File install_windows.ps1
+```
+
+Si falta algo que tengas que hacer tú, se para y dice qué es; hazlo y vuelve a ejecutarlo. Se puede
+repetir sin riesgo: solo hace lo que falta y nunca toca las claves. Lo que siempre es manual:
+
+- **Linux:** instalar Rust y volver a enchufar el adaptador. Pide la contraseña de `sudo` para los
+  paquetes (`apt`; en otras distribuciones te dice cuáles faltan) y la regla udev.
+- **Windows:** instalar los programas que falten (te da los comandos), Zadig y VB-CABLE.
+- **Los dos:** emparejar los AirPods la primera vez (ver [Claves](#claves)).
+
+Con `--no-autostart` (Linux) o `-NoAutostart` (Windows) no instala el arranque automático ni el
+comando. Si ya existen y son de otra copia del proyecto, los deja como están; `--force` / `-Force` los
+sustituye. No muevas la carpeta después de instalar.
+
+Las dos secciones siguientes explican lo mismo paso a paso, para hacerlo a mano.
+
 ## Instalación en Linux
 
 1. Paquetes del sistema (Debian, Ubuntu, Mint):
    ```
-   sudo apt install git python3-venv libsbc1 pipewire-bin wireplumber
+   sudo apt install git gcc python3-venv libsbc1 pipewire-bin wireplumber
    ```
    Rust con [rustup](https://rustup.rs): el `cargo` de los repositorios de Mint 22 es demasiado
    antiguo para este código (necesita la edición 2024).
@@ -144,7 +177,26 @@ emparejar otra vez: un emparejamiento nuevo del mismo adaptador invalida la clav
   puente. Se apaga 5 s después de que la última lo suelte y, si suena algo, en la primera pausa de
   al menos 1 s: al apagarlo hay que reiniciar el sonido (0,4 s) para que no se quede mudo uno de los
   auriculares. Así gastan menos batería. A cambio, al empezar a grabar hay algo más de medio segundo
-  de silencio. `PODS_MIC_ALWAYS=1` lo deja siempre encendido.
+  de silencio. Para controlarlo a mano, con el puente en marcha (vale hasta que se reinicie):
+
+  ```
+  airpods mic on      # siempre encendido
+  airpods mic off     # siempre apagado: las apps graban silencio
+  airpods mic auto    # solo mientras una app graba (por defecto)
+  airpods mic         # cómo está ahora
+  ```
+
+  Estos no esperan a una pausa. `PODS_MIC_ALWAYS=1` hace que el puente arranque con él encendido.
+- **El comando `airpods`:** sin nada más, trae los AirPods al PC (ver "Forzar la conexión"). Lo
+  dejan listo los instaladores; a mano, desde la carpeta del repositorio:
+
+  ```bash
+  ln -s "$PWD/packaging/airpods" ~/.local/bin/airpods    # Linux
+  ```
+
+  ```powershell
+  Set-Content "$env:LOCALAPPDATA\Microsoft\WindowsApps\airpods.cmd" "@call `"$PWD\packaging\airpods.cmd`" %*"    # Windows
+  ```
 - **Elegir los dispositivos:** en Linux, "AirPods (UB500)" y "AirPods (UB500) Micrófono" solo existen
   mientras están conectados. En Windows, la salida S/PDIF y "CABLE Output" pasan a ser los
   predeterminados.
@@ -165,7 +217,7 @@ emparejar otra vez: un emparejamiento nuevo del mismo adaptador invalida la clav
   ```
 
   Lo intenta durante 30 s y responde si se han conectado. Necesita que estén fuera del estuche y
-  cerca. Escucha solo en este equipo (127.0.0.1, puerto 47811; otro con `PODS_CLAIM_PORT`).
+  cerca. Escucha solo en este equipo (127.0.0.1, puerto 47811; otro con `PODS_CLAIM_PORT`). El comando `airpods` hace lo mismo.
 - **Fuera de alcance:** si se pierde el enlace, el puente se reconecta en cuanto vuelvan a estar
   puestos y libres.
 - **Si el puente se cae** con los AirPods puestos (USB atascado, fallo), al volver los recupera aunque
@@ -194,11 +246,11 @@ emparejar otra vez: un emparejamiento nuevo del mismo adaptador invalida la clav
 
 `tests/sim_airpods.py` simula los casos de uso de los AirPods (estuche, uno o dos auriculares,
 el iPhone que se los lleva, fuera de alcance, reinicios del puente...) contra la lógica real del
-puente, sin adaptador ni audio. Tarda un par de minutos:
+puente, sin adaptador ni audio. Con `-j 8` (8 escenarios a la vez) tarda unos 20 s:
 
 ```
-.venv/bin/python tests/sim_airpods.py          # Linux
-.venv\Scripts\python tests\sim_airpods.py      # Windows
+.venv/bin/python tests/sim_airpods.py -j 8       # Linux
+.venv\Scripts\python tests\sim_airpods.py -j 8   # Windows
 ```
 
 ## Licencias

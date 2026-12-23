@@ -17,6 +17,7 @@ import io
 import json
 import os
 import pathlib
+import socket
 import sys
 import tempfile
 import time
@@ -404,6 +405,9 @@ class World:
         ab.VolumeSync = FakeVolumeSync
         ab.backend.mic_in_use = lambda: pods.app_records
         ab.volume.sdp_records = lambda handle: {}
+        with socket.socket() as probe:  # a free port each time: the "dead" bridge may still hold its own
+            probe.bind(("127.0.0.1", 0))
+            ab.CLAIM_PORT = probe.getsockname()[1]
         self.bridge = ab.Bridge(ADDRESS)
         with contextlib.redirect_stdout(self.log):
             self.task = asyncio.create_task(self._run(self.bridge))
@@ -828,6 +832,42 @@ async def s_mic_on_demand(pods: AirPods, world: World) -> None:
     expect(pods.mic_orders == ["on", "off", "on"], f"used again: on again ({pods.mic_orders})")
 
 
+async def ask(world: World, request: str) -> str:
+    """What the --claim / --mic command does: ask the bridge over localhost."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", ab.CLAIM_PORT)
+    writer.write(f"{request}\n".encode())
+    answer = (await reader.read()).decode().strip()
+    writer.close()
+    return answer
+
+
+async def s_mic_commands(pods: AirPods, world: World) -> None:
+    FakeAudio.playing = True  # the commands do not wait for a silence
+    try:
+        answer = await ask(world, "mic status")
+        expect("only while" in answer and "not connected" in answer, f"auto by default ({answer})")
+        pods.put(lid=True, L="ear", R="ear")
+        await wait(10)
+        expect(pods.mic_orders == [], "auto, no app: off")
+        await ask(world, "mic on")
+        await wait(10)
+        expect(pods.mic_orders == ["on"], f"--mic on with no app: on and stays on ({pods.mic_orders})")
+        expect("now on" in await ask(world, "mic status"), "status says on")
+        pods.app_records = True
+        await ask(world, "mic off")
+        await wait(8)
+        expect(pods.mic_orders == ["on", "off"], f"--mic off: off at once even if an app records ({pods.mic_orders})")
+        expect(pods.audio_restarts == 1, "and the sound restarted")
+        expect("an app is recording" in world.log.getvalue(), "the log says why the app hears nothing")
+        await ask(world, "mic auto")
+        await wait(3)
+        expect(pods.mic_orders == ["on", "off", "on"], f"--mic auto with an app: on ({pods.mic_orders})")
+        expect("unknown" in await ask(world, "mic loud"), "an unknown mode is refused")
+        expect(world.bridge.mic_mode == "auto", "and changes nothing")
+    finally:
+        FakeAudio.playing = False
+
+
 async def s_mic_off_waits_for_silence(pods: AirPods, world: World) -> None:
     FakeAudio.playing = True
     try:
@@ -899,17 +939,42 @@ SCENARIOS = [
     ("music on the phone after a crash", s_phone_playing_after_crash, {"phone": True}),
     ("phone idle, no crash", s_phone_idle_without_crash, {"phone": True}),
     ("microphone only while an app records", s_mic_on_demand, {}),
+    ("microphone commands: on, off, auto", s_mic_commands, {}),
     ("microphone off waits for a silence", s_mic_off_waits_for_silence, {}),
     ("microphone off, the sound cannot restart", s_mic_off_restart_fails, {}),
     ("microphone stalls, or usage unknown", s_mic_stall_and_unknown, {}),
 ]
 
 
+async def run_parallel(names: list[str], jobs: int) -> int:
+    """One process per scenario, up to jobs at a time (they mostly wait, so more than the cores is fine)."""
+    slots = asyncio.Semaphore(jobs)
+
+    async def one(name: str) -> bool:
+        async with slots:
+            child = await asyncio.create_subprocess_exec(
+                sys.executable, __file__, f"={name}", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            out = (await child.communicate())[0].decode(errors="replace")
+        ok = child.returncode == 0
+        print(f"ok   {name}" if ok else out.rsplit("\n\n", 1)[0].rstrip(), flush=True)
+        return ok
+
+    passed = await asyncio.gather(*(one(name) for name in names))
+    print(f"\n{sum(passed)}/{len(passed)} scenarios ok")
+    return 0 if all(passed) else 1
+
+
 async def main() -> int:
+    """sim_airpods.py [-j N] [words in the name, or =exact name]..."""
     only = sys.argv[1:]
-    for name, body, opts in SCENARIOS:
-        if only and not any(o.lower() in name.lower() for o in only):
-            continue
+    jobs = 1
+    if only[:1] == ["-j"]:
+        jobs, only = int(only[1]), only[2:]
+    chosen = [s for s in SCENARIOS
+              if not only or any(s[0] == o[1:] if o.startswith("=") else o.lower() in s[0].lower() for o in only)]
+    if jobs > 1:
+        return await run_parallel([s[0] for s in chosen], jobs)
+    for name, body, opts in chosen:
         await scenario(name, body, **opts)
         ok, detail = results[-1][1], results[-1][2]
         print(f"{'ok  ' if ok else 'FAIL'} {name}", flush=True)

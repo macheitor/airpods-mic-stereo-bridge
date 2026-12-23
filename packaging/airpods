@@ -1,0 +1,12 @@
+#!/bin/sh
+# airpods                    connect the AirPods to this PC now
+# airpods mic on|off|auto    microphone always on, always off, or only while an app records
+# airpods mic                how the microphone is now
+# Install: ln -s "$PWD/packaging/airpods" ~/.local/bin/airpods
+root=$(dirname "$(dirname "$(readlink -f "$0")")")
+case "$1" in
+  "") set -- --claim ;;
+  mic) if [ -n "$2" ]; then set -- --mic "$2"; else set -- --mic; fi ;;
+  *) echo "usage: airpods | airpods mic [on|off|auto]" >&2; exit 2 ;;
+esac
+exec "$root/.venv/bin/python" "$root/airpods_bridge.py" "$@"
