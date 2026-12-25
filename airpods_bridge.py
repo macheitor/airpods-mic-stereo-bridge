@@ -70,6 +70,9 @@ STALL_MS = 100  # log stalls longer than this
 HEALTH_REPORT_S = 1.0  # how often buffer counters are checked (logged only when they change)
 CLOCK_REPORT_S = 300  # how often the speaker clock correction is logged
 STALE_BACKLOG = 16  # A2DP packets waiting beyond what the controller holds: drop new ones past this
+JAM_DROPS = 15  # after a radio jam that lost at least this many packets, restart the audio stream...
+JAM_CLEAR_S = 0.5  # ...once none has been lost for this long...
+JAM_RETRY_S = 30  # ...at most this often
 ADAPTER_CHECK_S = 2  # ask the adapter something this often...
 ADAPTER_TIMEOUT_S = 2  # ...expecting an answer within this (it answers in milliseconds)...
 ADAPTER_DEAD_S = 6  # ...and give up (exit, to be restarted) after this long without one
@@ -359,6 +362,7 @@ class Bridge:
             )
             tasks.append(asyncio.create_task(self.run_mic_on_demand(aap, stream, conn)))
             tasks.append(asyncio.create_task(self.restart_audio_on_swap(aap, stream, conn)))
+            tasks.append(asyncio.create_task(self.restart_audio_after_jam(stream, conn)))
             tasks.append(asyncio.create_task(VolumeSync(self.speaker).run(conn)))
             tasks.append(asyncio.create_task(self.watch_health()))
             tasks.append(asyncio.create_task(self.remember_connected()))
@@ -557,6 +561,26 @@ class Bridge:
                 if not await self.restart_audio(stream, conn):
                     return
                 print(f"[{ts()}] audio back {(time.monotonic() - primary_seen_at) * 1000:.0f} ms after the hand-over")
+
+    async def restart_audio_after_jam(self, stream, conn) -> None:
+        """After a radio jam the AirPods can stay silent although packets flow again (seen on 25-12:
+        28 packets lost, then no sound until they went back in the case). Restart the stream then."""
+        handled = last = self.stale_dropped
+        changed = 0.0
+        not_before = 0.0
+        while True:
+            await asyncio.sleep(0.1)
+            now = time.monotonic()
+            if self.stale_dropped != last:
+                last, changed = self.stale_dropped, now
+            elif last != handled and now - changed >= JAM_CLEAR_S and now >= not_before:
+                lost, handled = last - handled, last
+                if lost < JAM_DROPS:
+                    continue
+                print(f"[{ts()}] the radio jammed ({lost} packets lost): restarting the audio stream")
+                if not await self.restart_audio(stream, conn):
+                    return
+                not_before = time.monotonic() + JAM_RETRY_S
 
     async def restart_audio(self, stream, conn) -> bool:
         """A2DP suspend + start, so the AirPods share the sound between both buds again. If that

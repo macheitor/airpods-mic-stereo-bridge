@@ -52,7 +52,10 @@ MIC_CABLE = os.environ.get("PODS_MIC_CABLE", "VB-Audio Virtual Cable")
 SWITCH_DEFAULT = os.environ.get("PODS_SWITCH_DEFAULT", "1") != "0"
 SINK_DESC = f"{SPEAKER} (loopback)"
 MIC_DESC = f"CABLE Output ({MIC_CABLE})"
-ELD2PCM = HERE / "tools/eld2wav/target/release/eld2pcm.exe"
+# Microphone decoder in Python: Smart App Control blocks the locally built eld2pcm.exe (WinError 4551).
+# python.exe and not sys.executable, which is pythonw.exe under the logon task.
+ELD_DECODER = HERE / "eld_decoder.py"
+PYTHON = pathlib.Path(sys.executable).with_name("python.exe")
 MIC_RATE = 64000
 RENDER, CAPTURE = 0, 1
 
@@ -345,9 +348,9 @@ class LivePcm:
         self.switch.restore()
 
 
-# ---- microphone: AirPods uplink -> eld2pcm -> mic cable -------------------------------------------
+# ---- microphone: AirPods uplink -> eld_decoder.py -> mic cable -------------------------------------------
 class LiveMic:
-    """AAC-ELD units from the AirPods -> eld2pcm -> played into the mic cable (same API as Linux).
+    """AAC-ELD units from the AirPods -> eld_decoder.py -> played into the mic cable (same API as Linux).
 
     write() is called from the Bluetooth event loop and must never block it: units go into a
     bounded queue drained by a thread. If the decoder falls behind, old units are dropped.
@@ -356,7 +359,7 @@ class LiveMic:
     def __init__(self, max_units: int = 40, prefill_ms: int = 60, max_ms: int = 300) -> None:
         device = _mic_output_device()
         self.decoder = subprocess.Popen(
-            [str(ELD2PCM)],
+            [str(PYTHON), str(ELD_DECODER)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             # Under pythonw (logon task) there is no valid stderr to inherit: DuplicateHandle fails
@@ -502,8 +505,8 @@ def media_key(name: str) -> None:
 
 def check() -> None:
     """Fails early, with a useful message, if something the backend needs is missing."""
-    if not ELD2PCM.exists():
-        raise SystemExit("build the decoder first: cargo build --release --manifest-path tools/eld2wav/Cargo.toml")
+    if not ELD_DECODER.exists():
+        raise SystemExit(f"microphone decoder not found: {ELD_DECODER}")
     if not _speaker():
         raise SystemExit(f"speaker output '{SPEAKER}' not found (set PODS_SPEAKER; see: python win_backend.py devices)")
     if not _mic_endpoint(CAPTURE):

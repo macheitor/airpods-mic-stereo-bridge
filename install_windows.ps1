@@ -33,32 +33,10 @@ function Test-Python312 {
     return $LASTEXITCODE -eq 0
 }
 
-function Test-Cargo {
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { return $false }
-    $ErrorActionPreference = 'Continue'
-    $version = [string](& cargo --version 2>$null)
-    return ($version -match '^cargo (\d+\.\d+)') -and ([version]$Matches[1] -ge [version]'1.85')
-}
-
-function Test-BuildTools {
-    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-    if (-not (Test-Path $vswhere)) { return $false }
-    return [bool](& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
-}
-
 Write-Step 'Required programs'
 $missing = @()
 if (-not (Test-Path $python) -and -not (Test-Python312)) {
     $missing += 'Python 3.12:            winget install Python.Python.3.12'
-}
-if (-not (Test-Cargo)) {
-    $missing += 'Rust 1.85 or later:     winget install Rustlang.Rustup   (already installed? rustup update)'
-}
-if (-not (Test-BuildTools)) {
-    $missing += 'C++ build tools:        winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"'
-}
-if (-not (Test-Path "$root\sbc.dll") -and -not (Get-Command git -ErrorAction SilentlyContinue)) {
-    $missing += 'Git:                    winget install Git.Git'
 }
 if ($missing) {
     Write-Host 'Missing. Install these, open a new terminal and run this again:' -ForegroundColor Yellow
@@ -74,22 +52,10 @@ Invoke-Native 'Installing the Python packages' {
 }
 Write-Ok '.venv'
 
-Write-Step 'Microphone decoder'
-Invoke-Native 'Building the decoder' {
-    & cargo build --release --locked --manifest-path "$root\tools\eld2wav\Cargo.toml"
-}
-Write-Ok 'eld2pcm.exe'
-
-Write-Step 'SBC encoder (sbc.dll)'
-if (-not (Test-Path "$root\sbc.dll")) {
-    if (-not (Test-Path "$root\third_party\sbc\sbc\sbc.c")) {
-        Invoke-Native 'Downloading libsbc' {
-            & git clone --quiet --depth 1 https://git.kernel.org/pub/scm/bluetooth/sbc.git "$root\third_party\sbc"
-        }
-    }
-    Invoke-Native 'Building sbc.dll' { & "$root\tools\sbc-win\build-sbc.cmd" }
-}
-Write-Ok 'sbc.dll'
+Write-Step 'Audio codecs'
+Invoke-Native 'Loading the microphone decoder' { & $python "$root\eld_decoder.py" --check }
+Invoke-Native 'Loading the SBC encoder' { & $python "$root\sbc_encoder.py" }
+Write-Ok 'microphone decoder and SBC encoder'
 
 Write-Step 'Bluetooth adapter'
 $transport = if ($env:SPIKE_TRANSPORT) { $env:SPIKE_TRANSPORT } else { 'usb:2357:0604' }

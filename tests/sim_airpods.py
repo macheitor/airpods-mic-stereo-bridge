@@ -902,6 +902,22 @@ async def s_mic_off_restart_fails(pods: AirPods, world: World) -> None:
     expect(connected(pods), "the sound could not restart: reconnected")
 
 
+async def s_radio_jam(pods: AirPods, world: World) -> None:
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(10)
+    world.bridge.stale_dropped += 4
+    await asyncio.sleep(1.5)  # JAM_CLEAR_S and polling, in real time
+    expect(pods.audio_restarts == 0, f"a few packets lost: do not cut the sound ({pods.audio_restarts})")
+    for _ in range(4):
+        world.bridge.stale_dropped += 7
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(1.5)
+    expect(pods.audio_restarts == 1, f"a real jam: the sound restarts, once ({pods.audio_restarts})")
+    world.bridge.stale_dropped += 28
+    await asyncio.sleep(1.5)
+    expect(pods.audio_restarts == 1 and connected(pods), "another jam right after: not cut again yet")
+
+
 async def s_mic_stall_and_unknown(pods: AirPods, world: World) -> None:
     pods.app_records = None  # the system cannot say: keep the mic on rather than dead
     pods.mic_deaf = 2
@@ -942,6 +958,7 @@ SCENARIOS = [
     ("microphone commands: on, off, auto", s_mic_commands, {}),
     ("microphone off waits for a silence", s_mic_off_waits_for_silence, {}),
     ("microphone off, the sound cannot restart", s_mic_off_restart_fails, {}),
+    ("radio jam restarts the sound", s_radio_jam, {}),
     ("microphone stalls, or usage unknown", s_mic_stall_and_unknown, {}),
 ]
 

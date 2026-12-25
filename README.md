@@ -23,7 +23,10 @@ Estado: funciona en Linux (PipeWire) y en Windows 11.
 - **AirPods probados:** AirPods Pro 2 (USB-C, A3047/A3048). Otros modelos con el mismo protocolo
   podrían funcionar, pero no se han probado.
 - **Linux con PipeWire** (probado en Linux Mint 22) o **Windows 11**.
-- Python 3.12 y Rust 1.85 o posterior (para compilar el decodificador del micrófono).
+- Python 3.12. En Linux, además, Rust 1.85 o posterior (para compilar el decodificador del
+  micrófono). En Windows no se compila nada: los códecs son `eld_decoder.py` y `sbc_encoder.py`,
+  en Python, porque Smart App Control puede bloquear lo que se compila en el propio PC
+  (`WinError 4551`).
 
 ## Instalación rápida
 
@@ -118,8 +121,8 @@ Windows no deja que un programa cree dispositivos de audio, así que el puente u
 
 Pasos:
 
-1. Python 3.12, [Rust](https://rustup.rs) y Visual Studio Build Tools con el compilador de C++.
-2. Descargar el proyecto y crear el entorno:
+1. Python 3.12.
+2. Descargar el proyecto (con Git, o el ZIP de GitHub) y crear el entorno:
    ```
    git clone https://github.com/macheitor/airpods-mic-stereo-bridge.git
    cd airpods-mic-stereo-bridge
@@ -129,20 +132,14 @@ Pasos:
 3. [Zadig](https://zadig.akeo.ie): Options → List All Devices → el adaptador dedicado (UB500,
    `2357 0604`) → **WinUSB** → Replace Driver. Cuidado con no elegir el Bluetooth que usa Windows:
    se quedaría sin Bluetooth. Solo afecta a este Windows; el adaptador no cambia.
-4. Compilar el decodificador y libsbc:
-   ```
-   cargo build --release --manifest-path tools\eld2wav\Cargo.toml
-   git clone --depth 1 https://git.kernel.org/pub/scm/bluetooth/sbc.git third_party\sbc
-   tools\sbc-win\build-sbc.cmd
-   ```
-5. Instalar VB-CABLE y, en Configuración → Privacidad y seguridad → Micrófono, permitir que las
+4. Instalar VB-CABLE y, en Configuración → Privacidad y seguridad → Micrófono, permitir que las
    aplicaciones de escritorio accedan al micrófono.
-6. Comprobar: `.venv\Scripts\python win_backend.py devices` debe encontrarlo todo, y
+5. Comprobar: `.venv\Scripts\python win_backend.py devices` debe encontrarlo todo, y
    `.venv\Scripts\python win_backend.py volume` debe decir que la compensación de volumen es correcta.
-7. Emparejar los AirPods (solo la primera vez, ver [Claves](#claves)) y probar como en Linux:
+6. Emparejar los AirPods (solo la primera vez, ver [Claves](#claves)) y probar como en Linux:
    `.venv\Scripts\python airpods_spike.py run AA:BB:CC:DD:EE:FF --play tone --mic 10` y después
    `.venv\Scripts\python airpods_bridge.py`.
-8. Arranque al iniciar sesión, sin consola (log en `bridge.log`):
+7. Arranque al iniciar sesión, sin consola (log en `bridge.log`):
    ```
    powershell -ExecutionPolicy Bypass -File packaging\install-windows-task.ps1
    Start-ScheduledTask -TaskName "AirPods bridge"
@@ -256,5 +253,6 @@ puente, sin adaptador ni audio. Con `-j 8` (8 escenarios a la vez) tarda unos 20
 ## Licencias
 
 El decodificador AAC-ELD de `third_party/pods-aac` procede de Pods (licencia MIT, incluida).
-En Windows, `sbc.dll` se compila a partir de libsbc (LGPL 2.1), que no se incluye en el repositorio.
+`eld_decoder.py` es una adaptación suya a Python. libsbc (LGPL 2.1) no se incluye: en Windows es
+opcional (`tools/sbc-win/build-sbc.cmd` compila `sbc.dll`, que gasta algo menos de CPU).
 El firmware de `firmware/` es de Realtek y procede de linux-firmware.
