@@ -25,6 +25,7 @@ otherwise Windows would play into a dead output while the AirPods are on the iPh
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import queue
@@ -139,7 +140,13 @@ ROLES = (0, 1, 2)  # eConsole, eMultimedia, eCommunications
 
 
 class DefaultSwitch:
-    """Makes an endpoint the default for every role, and puts back the previous defaults later."""
+    """Makes an endpoint the default for every role, and puts back the previous defaults later.
+
+    The previous ones are also kept in a file: if the bridge dies without putting them back (task
+    stopped, stuck USB), the next one finds its own device as the default and could not tell.
+    """
+
+    FILE = HERE / "default-devices.json"  # {flow: {"ours": id, "previous": {role: id}}}
 
     def __init__(self, dev_id: str | None, flow: int) -> None:
         self.flow = flow
@@ -147,11 +154,40 @@ class DefaultSwitch:
         self.ours = dev_id if SWITCH_DEFAULT else None
         if not self.ours:
             return
+        left = self._load().get(str(flow), {})
         for role in ROLES:
             current = _default_id(flow, role)
+            if current in (self.ours, left.get("ours")):  # left by a bridge that died
+                current = left.get("previous", {}).get(str(role))
             if current and current != self.ours:
                 self.previous[role] = current
+        self._save(flow, {"ours": self.ours, "previous": self.previous})
+        for role in ROLES:
             self._set(self.ours, role)
+
+    @classmethod
+    def _load(cls) -> dict:
+        try:
+            saved = json.loads(cls.FILE.read_text(encoding="utf-8"))
+            return saved if isinstance(saved, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    @classmethod
+    def _save(cls, flow: int, entry: dict | None) -> None:
+        saved = cls._load()
+        saved.pop(str(flow), None)
+        if entry:
+            saved[str(flow)] = entry
+        try:
+            if saved:
+                new = cls.FILE.with_suffix(".tmp")  # replaced whole: dying halfway must not lose it
+                new.write_text(json.dumps(saved), encoding="utf-8")
+                new.replace(cls.FILE)
+            else:
+                cls.FILE.unlink(missing_ok=True)
+        except OSError as error:
+            print(f"could not note the previous audio devices: {error}")
 
     @staticmethod
     def _set(dev_id: str, role: int) -> None:
@@ -160,7 +196,7 @@ class DefaultSwitch:
 
         try:
             AudioUtilities.SetDefaultDevice(dev_id, [ERole(role)])
-        except OSError as error:
+        except (OSError, comtypes.COMError) as error:  # COMError: that device is gone
             print(f"could not change the default audio device: {error}")
 
     def restore(self) -> None:
@@ -170,6 +206,16 @@ class DefaultSwitch:
             if _default_id(self.flow, role) == self.ours:  # the user did not pick another meanwhile
                 self._set(dev_id, role)
         self.ours = None
+        self._save(self.flow, None)
+
+    @classmethod
+    def restore_left(cls) -> None:
+        """Puts back the defaults that a bridge that died left changed. Only while not connected."""
+        for flow, entry in cls._load().items():
+            left = cls.__new__(cls)
+            left.flow, left.ours = int(flow), entry["ours"]
+            left.previous = {int(role): dev_id for role, dev_id in entry["previous"].items()}
+            left.restore()
 
 
 def raise_priority() -> None:

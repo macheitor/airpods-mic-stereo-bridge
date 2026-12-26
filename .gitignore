@@ -25,4 +25,6 @@ sbc.dll
 # Local working notes
 HANDOFF.md
 bridge-state.json
+default-devices.json
+default-devices.tmp
 sysdiagnose_*

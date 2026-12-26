@@ -722,6 +722,14 @@ def paired_address() -> str:
     return addresses[0]
 
 
+async def restore_left_defaults(bridge: Bridge) -> None:
+    """Windows: if the previous bridge died connected, the default audio devices are still ours and
+    nobody hears them. Put the others back, unless the AirPods return soon (then session() needs them)."""
+    await asyncio.sleep(max(0.0, bridge.resume_until - time.monotonic()))
+    if bridge.speaker is None:
+        backend.DefaultSwitch.restore_left()
+
+
 async def main_async(address: str | None = None) -> None:
     address = address or paired_address()
     if sys.platform == "win32":
@@ -740,9 +748,12 @@ async def main_async(address: str | None = None) -> None:
     print(f"[{ts()}] bridge started")
     done = threading.Event()
     threading.Thread(target=bridge.watchdog, args=(done,), daemon=True).start()
+    leftovers = asyncio.create_task(restore_left_defaults(bridge)) if sys.platform == "win32" else None
     try:
         await bridge.run()
     finally:
+        if leftovers:
+            leftovers.cancel()
         done.set()
         bridge.close()
         print(f"[{ts()}] bye")

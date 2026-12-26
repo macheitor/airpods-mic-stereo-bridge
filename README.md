@@ -230,8 +230,9 @@ emparejar otra vez: un emparejamiento nuevo del mismo adaptador invalida la clav
   aplicaciones de escritorio (Privacidad y seguridad → Micrófono).
 - **Windows: no suena nada.** Ejecuta `win_backend.py devices` para ver qué salida usa el puente y
   comprueba que sea la predeterminada mientras los AirPods están conectados.
-- **Windows: el sonido sigue en S/PDIF tras cerrar el puente.** Pasa si se mata el proceso a la
-  fuerza (Administrador de tareas): no llega a restaurar los dispositivos anteriores. Cámbialos a mano.
+- **Windows: el sonido sigue en la salida del puente tras cerrarlo.** Pasa si se detiene a la fuerza
+  (Administrador de tareas, `Stop-ScheduledTask`). Los dispositivos anteriores quedan anotados en
+  `default-devices.json` y vuelven cuando el puente arranca otra vez; si no lo vas a arrancar, cámbialos a mano.
 - **Cortes de audio cortos.** Busca líneas `health:` en el log, con la hora de cada corte. Un
   `Bluetooth backlog` o `late A2DP packets dropped` apunta a la radio o al USB: conecta el adaptador
   fuera de hubs (un alargador USB 2.0 sirve), lejos de puertos USB 3 y de otros receptores de 2,4 GHz.
