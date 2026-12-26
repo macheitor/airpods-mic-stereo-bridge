@@ -53,7 +53,7 @@ MIC_CABLE = os.environ.get("PODS_MIC_CABLE", "VB-Audio Virtual Cable")
 SWITCH_DEFAULT = os.environ.get("PODS_SWITCH_DEFAULT", "1") != "0"
 SINK_DESC = f"{SPEAKER} (loopback)"
 MIC_DESC = f"CABLE Output ({MIC_CABLE})"
-# Microphone decoder in Python: Smart App Control blocks the locally built eld2pcm.exe (WinError 4551).
+# Microphone decoder in Python: Smart App Control can block locally built programs (WinError 4551).
 # python.exe and not sys.executable, which is pythonw.exe under the logon task.
 ELD_DECODER = HERE / "eld_decoder.py"
 PYTHON = pathlib.Path(sys.executable).with_name("python.exe")

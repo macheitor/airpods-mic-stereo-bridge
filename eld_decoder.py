@@ -1,22 +1,27 @@
 """AAC-ELD decoder for the AirPods microphone, in Python + numpy (no compiled .exe).
 
-Port of third_party/pods-aac (MIT, from Pods), limited like it to the AirPods' format: ER AAC-ELD, mono,
-480-sample frames, no SBR. Run as a script it is a drop-in replacement for eld2pcm: it reads
-`stamp u32 LE, len u8, unit` records on stdin and writes 64 kHz mono 16-bit PCM on stdout.
+Port of pods-aac, the Rust decoder of Pods (MIT, see third_party/pods-LICENSE), limited like it to the
+AirPods' format: ER AAC-ELD, mono,
+480-sample frames, no SBR.
 
-The Huffman codebooks and the window are read from the Rust sources in third_party/pods-aac.
+  python eld_decoder.py                    what the bridge runs: reads `stamp u32 LE, len u8, unit`
+                                           records on stdin, writes 64 kHz mono 16-bit PCM on stdout
+  python eld_decoder.py IN.eld OUT.wav     converts a capture of airpods_spike.py
+  python eld_decoder.py --check            checks that it works on this system
 """
 
 from __future__ import annotations
 
 import math
-import pathlib
-import re
 import struct
 import sys
+import wave
 
 import numpy as np
 
+from eld_tables import CODEBOOKS, ELD_WINDOW_480
+
+RATE = 64000
 M = 480
 NUM_SWB = 35
 TNS_MAX_BANDS = 31
@@ -25,7 +30,6 @@ BAND_EDGES = (
     0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 132,
     144, 156, 172, 188, 212, 240, 272, 304, 336, 368, 400, 432, 480,
 )  # fmt: skip
-TABLES = pathlib.Path(__file__).resolve().parent / "third_party/pods-aac/src/tables"
 
 
 class DecodeError(ValueError):
@@ -33,26 +37,7 @@ class DecodeError(ValueError):
 
 
 # ---- tables ---------------------------------------------------------------------------------------
-def _load_codebooks() -> dict[str, list[tuple[int, int]]]:
-    text = (TABLES / "huffman.rs").read_text(encoding="utf-8")
-    books = {}
-    for name, count, body in re.findall(r"const (\w+): \[\(u8, u\d+\); (\d+)\] = \[(.*?)\];", text, re.S):
-        books[name] = [(int(n), int(code, 16)) for n, code in re.findall(r"\((\d+), 0x([0-9a-f]+)\)", body)]
-        if len(books[name]) != int(count):
-            raise RuntimeError(f"unexpected contents in {TABLES / 'huffman.rs'}: {name}")
-    return books
-
-
-def _load_window() -> np.ndarray:
-    text = (TABLES / "window.rs").read_text(encoding="utf-8")
-    body = re.search(r"ELD_WINDOW_480: \[f64; 1800\] = \[(.*?)\];", text, re.S).group(1)
-    window = np.array([float(x) for x in re.findall(r"-?\d+\.\d+", body)])
-    if len(window) != 1800:
-        raise RuntimeError(f"unexpected contents in {TABLES / 'window.rs'}")
-    return np.concatenate([window, np.zeros(120)]).reshape(4, M)
-
-
-def _lookup(book: list[tuple[int, int]], values: list) -> tuple[int, int, list]:
+def _lookup(book: tuple[tuple[int, int], ...], values: list) -> tuple[int, int, list]:
     """(width, mask, table): the next `width` bits index the table, which gives (bits used, value)."""
     width = max(n for n, _ in book)
     table: list = [None] * (1 << width)
@@ -70,7 +55,7 @@ def _signed43(q: int) -> float:
 
 
 def _build_spectral() -> tuple[tuple, list]:
-    books = _load_codebooks()
+    books = CODEBOOKS
     sf = _lookup(books["HCOD_SF"], [i - 60 for i in range(121)])
     spectral: list = [None]
     for cb in range(1, 12):
@@ -92,7 +77,7 @@ def _build_spectral() -> tuple[tuple, list]:
 
 SF_TABLE, SPECTRAL = _build_spectral()
 SF_GAIN = [2.0 ** ((sf - 160) / 4) for sf in range(256)]
-WINDOW = _load_window()
+WINDOW = np.concatenate([ELD_WINDOW_480, np.zeros(120)]).reshape(4, M)
 _n = np.arange(M) + 0.5
 DCT4 = np.cos(np.pi / M * np.outer(_n, _n)) / M
 
@@ -287,34 +272,75 @@ class Decoder:
                 state.pop()
 
 
-def main() -> None:
-    stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+def decode_stream(source, sink) -> tuple[int, int]:
+    """Decodes records until the source ends. Returns (units, units that could not be decoded)."""
     decoder = Decoder()
     silence = bytes(M * 2)
     last = None
-    while len(head := stdin.read(5)) == 5:
+    units = errors = 0
+    while len(head := source.read(5)) == 5:
         stamp, length = struct.unpack("<IB", head)
-        unit = stdin.read(length)
+        unit = source.read(length)
         if len(unit) < length:
-            return
+            break
         if last is not None:
             step = (stamp - last) & 0xFFFFFFFF
             missing = max(step // 180 - 1, 0)
             if step != 180 and missing <= 8:  # fill short gaps so timing stays steady
-                stdout.write(silence * missing)
+                sink.write(silence * missing)
         last = stamp
+        units += 1
         try:
             pcm = (np.clip(decoder.decode(unit), -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
         except DecodeError:
+            errors += 1
             pcm = silence
-        stdout.write(pcm)
-        stdout.flush()
+        sink.write(pcm)
+        sink.flush()
+    return units, errors
+
+
+class _WavSink:
+    def __init__(self, wav: wave.Wave_write) -> None:
+        self.write = wav.writeframesraw
+
+    def flush(self) -> None:
+        pass
+
+
+def to_wav(capture: str, out: str) -> None:
+    with open(capture, "rb") as source, wave.open(out, "wb") as wav:
+        wav.setparams((1, 2, RATE, 0, "NONE", ""))
+        units, errors = decode_stream(source, _WavSink(wav))
+        seconds = wav.tell() / RATE
+    print(f"{out}: {seconds:.2f} s, {units} units, {errors} with errors")
+
+
+def check() -> None:
+    """Known units (from the tests of pods-aac): silence, a tone, and a cut one that must be refused."""
+    decoder = Decoder()
+    if decoder.decode(bytes(2)).any():
+        raise SystemExit("microphone decoder: silence does not decode to silence")
+    peak = np.abs(decoder.decode(bytes.fromhex("b4044250"))).max()
+    if not 0.06 < peak < 0.08:
+        raise SystemExit(f"microphone decoder: wrong level in the test tone ({peak:.3f})")
+    try:
+        decoder.decode(bytes.fromhex("b404"))
+    except DecodeError:
+        return
+    raise SystemExit("microphone decoder: it accepts a cut unit")
 
 
 if __name__ == "__main__":
-    if "--check" in sys.argv:  # reaching this line means numpy and the tables loaded
+    if sys.argv[1:] == ["--check"]:
+        check()
         sys.exit(0)
+    if len(sys.argv) == 3:
+        to_wav(*sys.argv[1:])
+        sys.exit(0)
+    if len(sys.argv) != 1:
+        sys.exit(__doc__)
     try:
-        main()
+        decode_stream(sys.stdin.buffer, sys.stdout.buffer)
     except (BrokenPipeError, OSError, KeyboardInterrupt):
         pass

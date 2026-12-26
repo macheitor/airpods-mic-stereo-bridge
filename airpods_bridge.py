@@ -738,8 +738,6 @@ async def main_async(address: str | None = None) -> None:
         for tool in ("pw-record", "pw-cat"):
             if not shutil.which(tool):
                 raise SystemExit(f"{tool} not found (PipeWire tools)")
-        if not backend.ELD2PCM.exists():
-            raise SystemExit("build the decoder first: cargo build --release --manifest-path tools/eld2wav/Cargo.toml")
     bridge = Bridge(address)
     loop = asyncio.get_running_loop()
     if sys.platform != "win32":  # Windows has no loop signal handlers: Ctrl+C cancels asyncio.run

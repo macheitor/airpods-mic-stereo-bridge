@@ -23,14 +23,13 @@ Estado: funciona en Linux (PipeWire) y en Windows 11.
 - **AirPods probados:** AirPods Pro 2 (USB-C, A3047/A3048). Otros modelos con el mismo protocolo
   podrían funcionar, pero no se han probado.
 - **Linux con PipeWire** (probado en Linux Mint 22) o **Windows 11**.
-- Python 3.12. En Linux, además, Rust 1.85 o posterior (para compilar el decodificador del
-  micrófono). En Windows no se compila nada: los códecs son `eld_decoder.py` y `sbc_encoder.py`,
-  en Python, porque Smart App Control puede bloquear lo que se compila en el propio PC
-  (`WinError 4551`).
+- Python 3.12. No se compila nada: el decodificador del micrófono (`eld_decoder.py`) está en Python, y
+  el sonido se codifica con libsbc en Linux (paquete del sistema) y con `sbc_encoder.py` en Windows,
+  donde Smart App Control puede bloquear lo que se compila en el propio PC (`WinError 4551`).
 
 ## Instalación rápida
 
-Un script por sistema prepara Python, compila lo necesario, comprueba el adaptador y el audio, y deja
+Un script por sistema prepara Python, comprueba el adaptador y el audio, y deja
 el puente arrancando con la sesión y el comando `airpods` instalado:
 
 ```bash
@@ -50,7 +49,7 @@ powershell -ExecutionPolicy Bypass -File install_windows.ps1
 Si falta algo que tengas que hacer tú, se para y dice qué es; hazlo y vuelve a ejecutarlo. Se puede
 repetir sin riesgo: solo hace lo que falta y nunca toca las claves. Lo que siempre es manual:
 
-- **Linux:** instalar Rust y volver a enchufar el adaptador. Pide la contraseña de `sudo` para los
+- **Linux:** volver a enchufar el adaptador. Pide la contraseña de `sudo` para los
   paquetes (`apt`; en otras distribuciones te dice cuáles faltan) y la regla udev.
 - **Windows:** instalar los programas que falten (te da los comandos), Zadig y VB-CABLE.
 - **Los dos:** emparejar los AirPods la primera vez (ver [Claves](#claves)).
@@ -65,10 +64,8 @@ Las dos secciones siguientes explican lo mismo paso a paso, para hacerlo a mano.
 
 1. Paquetes del sistema (Debian, Ubuntu, Mint):
    ```
-   sudo apt install git gcc python3-venv libsbc1 pipewire-bin wireplumber
+   sudo apt install git python3-venv libsbc1 pipewire-bin wireplumber
    ```
-   Rust con [rustup](https://rustup.rs): el `cargo` de los repositorios de Mint 22 es demasiado
-   antiguo para este código (necesita la edición 2024).
 2. Descargar el proyecto. El servicio de systemd espera la carpeta `~/projects/pods`; si usas otra,
    cambia las rutas en `packaging/airpods-bridge.service`.
    ```
@@ -76,7 +73,6 @@ Las dos secciones siguientes explican lo mismo paso a paso, para hacerlo a mano.
    cd ~/projects/pods
    python3 -m venv .venv
    .venv/bin/pip install -r requirements.txt
-   cargo build --release --manifest-path tools/eld2wav/Cargo.toml
    ```
 3. Reservar el adaptador para el puente: la regla udev da permiso a tu usuario y aparta a BlueZ
    (si BlueZ lo usa, Bumble se queda colgado al iniciarlo). Después, desenchufa y vuelve a enchufar
@@ -89,7 +85,7 @@ Las dos secciones siguientes explican lo mismo paso a paso, para hacerlo a mano.
 4. Emparejar los AirPods con el adaptador (solo la primera vez, ver [Claves](#claves)).
 5. Probar sin el sistema de audio: debe oírse un tono que cambia de oído cada segundo y grabarse el
    micrófono en `capture-*.eld` (se convierte a WAV con
-   `tools/eld2wav/target/release/eld2wav capture-….eld capture.wav`).
+   `.venv/bin/python eld_decoder.py capture-….eld capture.wav`).
    ```
    .venv/bin/python airpods_spike.py run AA:BB:CC:DD:EE:FF --play tone --mic 10
    ```
@@ -253,7 +249,7 @@ puente, sin adaptador ni audio. Con `-j 8` (8 escenarios a la vez) tarda unos 20
 
 ## Licencias
 
-El decodificador AAC-ELD de `third_party/pods-aac` procede de Pods (licencia MIT, incluida).
-`eld_decoder.py` es una adaptación suya a Python. libsbc (LGPL 2.1) no se incluye: en Windows es
+El decodificador AAC-ELD (`eld_decoder.py` y `eld_tables.py`) es una adaptación a Python del de Pods
+(licencia MIT, en `third_party/pods-LICENSE`). libsbc (LGPL 2.1) no se incluye: en Windows es
 opcional (`tools/sbc-win/build-sbc.cmd` compila `sbc.dll`, que gasta algo menos de CPU).
 El firmware de `firmware/` es de Realtek y procede de linux-firmware.

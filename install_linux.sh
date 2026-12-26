@@ -35,7 +35,6 @@ step "System packages"
 missing_packages() {
   python3 -c 'import venv, ensurepip' 2>/dev/null || echo python3-venv
   python3 -c 'import ctypes; ctypes.CDLL("libsbc.so.1")' 2>/dev/null || echo libsbc1
-  command -v cc >/dev/null || echo gcc
   { command -v pw-cat && command -v pw-link && command -v pw-dump; } >/dev/null || echo pipewire-bin
   command -v wpctl >/dev/null || echo wireplumber
 }
@@ -53,13 +52,6 @@ if [ ! -x "$python" ] && ! python3 -c 'import sys; sys.exit(sys.version_info < (
   echo "Python 3.12 or later is needed; this system has $(python3 --version)" >&2
   exit 1
 fi
-[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"  # rustup installed, but not in this shell's PATH yet
-cargo_version=$(cargo --version 2>/dev/null | cut -d' ' -f2 || true)
-if [ -z "$cargo_version" ] || [ "$(printf '1.85\n%s\n' "$cargo_version" | sort -V | head -n1)" != 1.85 ]; then
-  echo "Rust 1.85 or later is needed (found: ${cargo_version:-none}). Install it from https://rustup.rs," >&2
-  echo "or update it with 'rustup update', and run this again. The distribution's cargo is often too old." >&2
-  exit 1
-fi
 ok "nothing missing"
 
 step "Python environment"
@@ -68,8 +60,8 @@ step "Python environment"
 ok ".venv"
 
 step "Microphone decoder"
-cargo build --release --locked --manifest-path "$root/tools/eld2wav/Cargo.toml"
-ok "eld2pcm"
+"$python" "$root/eld_decoder.py" --check
+ok "eld_decoder.py"
 
 step "Bluetooth adapter"
 transport=${SPIKE_TRANSPORT:-usb:2357:0604}

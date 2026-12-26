@@ -11,7 +11,7 @@ Usage (from the project folder):
   .venv/bin/python airpods_spike.py pair <AA:BB:CC:DD:EE:FF>
   .venv/bin/python airpods_spike.py run  <AA:BB:CC:DD:EE:FF> [--mic SECONDS] [--play tone|FILE.wav] [--anc ...]
 Then decode a microphone capture with:
-  tools/eld2wav/target/release/eld2wav capture.eld capture.wav
+  .venv/bin/python eld_decoder.py capture.eld capture.wav
 """
 
 from __future__ import annotations
@@ -461,7 +461,7 @@ async def cmd_run(address: str, mic_seconds: float, anc: str | None, listen: flo
                 await asyncio.sleep(1.0)
                 aap.capture = None
             print(f"[{ts()}] capture saved: {path}")
-            print(f"   decode: tools/eld2wav/target/release/eld2wav {path.name} {path.with_suffix('.wav').name}")
+            print(f"   decode: python eld_decoder.py {path.name} {path.with_suffix('.wav').name}")
         elif listen > 0:
             await asyncio.sleep(listen)
 

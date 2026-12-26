@@ -11,6 +11,7 @@ from __future__ import annotations
 import pathlib
 import queue
 import subprocess
+import sys
 import threading
 import time
 
@@ -20,7 +21,7 @@ SINK_NAME = "airpods_ub500"
 SINK_DESC = "AirPods (UB500)"
 MIC_NAME = "airpods_ub500_mic"
 MIC_DESC = "AirPods (UB500) Micrófono"
-ELD2PCM = pathlib.Path(__file__).resolve().parent / "tools/eld2wav/target/release/eld2pcm"
+ELD_DECODER = pathlib.Path(__file__).resolve().parent / "eld_decoder.py"
 
 
 # ---- media keys (the AirPods' stem presses, via AVRCP) -------------------------------------------
@@ -211,14 +212,16 @@ def mic_in_use(listing: str | None = None) -> bool | None:
 
 
 class LiveMic:
-    """AAC-ELD units from the AirPods -> eld2pcm -> pw-cat exposing a virtual microphone.
+    """AAC-ELD units from the AirPods -> eld_decoder.py -> pw-cat exposing a virtual microphone.
 
     write() is called from the Bluetooth event loop and must never block it: units go into a
     bounded queue drained by a thread. If the decoder or PipeWire fall behind, old units are dropped.
     """
 
     def __init__(self, max_units: int = 40) -> None:  # 40 units = 300 ms
-        self.decoder = subprocess.Popen([str(ELD2PCM)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.decoder = subprocess.Popen(
+            [sys.executable, str(ELD_DECODER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        )
         self.player = subprocess.Popen(
             [
                 "pw-cat", "--playback",
