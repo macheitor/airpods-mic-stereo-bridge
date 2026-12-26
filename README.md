@@ -247,6 +247,9 @@ puente, sin adaptador ni audio. Con `-j 8` (8 escenarios a la vez) tarda unos 20
 .venv\Scripts\python tests\sim_airpods.py -j 8   # Windows
 ```
 
+`tests/test_parts.py` comprueba las piezas que el simulador sustituye (colgar el enlace, compensar el
+volumen, volver a los dispositivos anteriores, abrir y cerrar el micrófono), sin tocar tu audio.
+
 ## Licencias
 
 El decodificador AAC-ELD (`eld_decoder.py` y `eld_tables.py`) es una adaptación a Python del de Pods

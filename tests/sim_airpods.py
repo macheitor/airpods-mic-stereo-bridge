@@ -46,6 +46,9 @@ if hasattr(ab, "RESUME_IDLE_S"):
     ab.RESUME_IDLE_S *= SCALE
 if hasattr(ab, "AAP_SETTLE_S"):
     ab.AAP_SETTLE_S *= SCALE
+for name in ("AUDIO_CHECK_S", "AUDIO_REOPEN_S"):
+    if hasattr(ab, name):
+        setattr(ab, name, getattr(ab, name) * SCALE)
 for name in ("MIC_POLL_S", "MIC_OFF_DELAY_S", "MIC_OFF_SETTLE_S", "MIC_STALL_S", "MIC_RESTART_S"):
     setattr(ab, name, getattr(ab, name) * SCALE)
 if hasattr(ab, "INCOMING_ENCRYPT_WAIT_S"):
@@ -92,6 +95,10 @@ class AirPods:
         self.audio_restarts = 0
         self.restart_fails = 0  # refuse this many restarts of the audio stream
         self.mic_deaf = 0  # ignore this many "on" orders (audio stalls)
+        self.setup_hangs = 0  # this many A2DP setups never get an answer
+        self.drop_during_auth = 0  # drop the link this many times while it is being encrypted
+        self.restart_takes = 0.0  # seconds to restart the audio stream
+        self.irk = IRK
 
     # -- what the user does
     def put(self, lid: bool | None = None, **buds: str) -> None:
@@ -307,7 +314,10 @@ class FakeAap:
         await asyncio.sleep(0.005)
 
     def send(self, pdu: bytes) -> None:
-        if pdu == spike.UPLINK_START:
+        if pdu == proximity.REQUEST_PROXIMITY_KEYS:
+            self.queue.put_nowait(proximity.KEYS_REPLY_PREFIX + b"\x02\x01\x00\x10\x00" + self.pods.irk
+                                  + b"\x04\x00\x10\x00" + bytes(16))
+        elif pdu == spike.UPLINK_START:
             self.pods.mic_orders.append("on")
             if self.pods.mic_deaf:
                 self.pods.mic_deaf -= 1
@@ -339,26 +349,49 @@ class FakeStream(FakePump):
         if self.pods.restart_fails:
             self.pods.restart_fails -= 1
             raise ConnectionError("suspend refused")
+        await asyncio.sleep(self.pods.restart_takes)
         self.pods.audio_restarts += 1
 
 
 class FakeAudio:  # LivePcm / LiveMic
     underruns = dropped_ms = dropped = 0
     playing = False  # something audible is playing on the PC
+    open: list[FakeAudio] = []
+    close_fails = False
 
     def __init__(self, *args, **kwargs) -> None:
-        pass
+        self.why = None
+        FakeAudio.open.append(self)
+
+    def broken(self) -> str | None:
+        return self.why
 
     def silent_for(self) -> float:
         return 0.0 if FakeAudio.playing else float("inf")
 
     def close(self) -> None:
-        pass
+        if self in FakeAudio.open:
+            FakeAudio.open.remove(self)
+        if FakeAudio.close_fails:
+            raise OSError("PortAudioError")
+
+
+class FakeMic(FakeAudio):
+    fails = 0  # this many attempts to open it fail
+
+    def __init__(self, *args, **kwargs) -> None:
+        if FakeMic.fails:
+            FakeMic.fails -= 1
+            raise RuntimeError("microphone cable not found")
+        super().__init__()
 
 
 class FakeVolumeSync:
     def __init__(self, speaker) -> None:
-        pass
+        self.speaker = speaker
+
+    def use(self, speaker) -> None:
+        self.speaker = speaker
 
     async def run(self, conn) -> None:
         await asyncio.Event().wait()
@@ -392,9 +425,16 @@ class World:
             await asyncio.sleep(PAGE_TIME)
             if not pods.page():
                 raise ConnectionError("page timeout")
+            if pods.drop_during_auth:  # what Bumble does then
+                pods.drop_during_auth -= 1
+                pods.host = None
+                raise asyncio.CancelledError("abort: disconnection event occurred.")
             return FakeConn(pods)
 
         async def start_a2dp(conn, play, seconds, pcm_factory=None, skip=None):
+            if pods.setup_hangs:
+                pods.setup_hangs -= 1
+                await asyncio.Event().wait()
             return FakeStream(pods), FakePump()
 
         spike.HERE = self.workdir
@@ -403,7 +443,7 @@ class World:
         spike.connect = connect
         spike.start_a2dp = start_a2dp
         spike.Aap = lambda channel: FakeAap(pods)
-        ab.LivePcm = ab.LiveMic = FakeAudio
+        ab.LivePcm, ab.LiveMic = FakeAudio, FakeMic
         ab.VolumeSync = FakeVolumeSync
         ab.backend.mic_in_use = lambda: pods.app_records
         ab.volume.sdp_records = lambda handle: {}
@@ -954,6 +994,151 @@ async def s_mic_stall_and_unknown(pods: AirPods, world: World) -> None:
     expect(pods.mic_orders == ["on"] * 3, f"no audio after asking: asks again, and stops once it flows ({pods.mic_orders})")
 
 
+async def s_drop_while_setup_waits(pods: AirPods, world: World) -> None:
+    """Bumble leaves some requests waiting forever if the link drops before the answer."""
+    pods.setup_hangs = 1
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(5)
+    expect(connected(pods) and not world.bridge.ready.is_set(), "setup: linked, waiting for an answer")
+    pods._drop_bridge(0x08)
+    await wait(8)
+    expect(connected(pods) and world.bridge.ready.is_set(), "the link dropped while waiting: starts over and connects")
+    pods._drop_bridge(0x08)
+    pods.setup_hangs = 1
+    await wait(8)
+    world.bridge.stop.set()
+    await wait(5)
+    expect(world.task.done(), "asked to stop while waiting: stops")
+
+
+async def s_drop_during_auth(pods: AirPods, world: World) -> None:
+    pods.drop_during_auth = 2
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(15)
+    expect(not world.task.done(), "the bridge must survive the link dropping while it is encrypted")
+    expect(connected(pods), "and connect afterwards")
+
+
+async def s_microphone_does_not_open(pods: AirPods, world: World) -> None:
+    FakeMic.fails = 3
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(25)
+    expect(connected(pods) and world.bridge.ready.is_set(), "the microphone opens at the 4th attempt: connected")
+    expect(len(FakeAudio.open) == 2, f"nothing left open by the failed attempts ({len(FakeAudio.open)})")
+
+
+async def s_close_fails(pods: AirPods, world: World) -> None:
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(5)
+    before = list(FakeAudio.open)
+    FakeAudio.close_fails = True
+    pods._drop_bridge(0x08)
+    await wait(1)
+    expect(not world.task.done(), "a virtual device that cannot be closed must not stop the bridge")
+    expect(not any(device in FakeAudio.open for device in before), "and the other one is closed too")
+    await wait(5)
+    expect(connected(pods), "and it reconnects")
+
+
+async def s_audio_dies(pods: AirPods, world: World) -> None:
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(5)
+    pages, bridge = pods.pages, world.bridge
+    speaker, mic = bridge.speaker, bridge.mic
+    speaker.why = "loopback: format changed"
+    await wait(3)
+    expect(bridge.speaker is not speaker and bridge.mic is mic, "the speaker is opened again, only that one")
+    FakeMic.fails = 1
+    mic.why = "the decoder ended"
+    await wait(5)
+    expect(bridge.mic is mic and connected(pods), "the microphone cannot be opened yet: the music goes on")
+    await wait(10)
+    expect(bridge.mic is not mic, "and it is tried again")
+    expect(len(FakeAudio.open) == 2, f"the old ones are closed ({len(FakeAudio.open)})")
+    expect(connected(pods) and pods.pages == pages, "without dropping the link")
+
+
+async def s_claim_while_connecting(pods: AirPods, world: World) -> None:
+    original = pods.page
+
+    def page() -> bool:  # the command comes while the bridge is already paging
+        world.bridge.claim_until = time.monotonic() + ab.CLAIM_S
+        world.bridge.wake.set()
+        return original()
+
+    pods.page = page
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(5)
+    expect(connected(pods), "connected")
+    pods.page = original
+    pods.put(lid=False)
+    pods.phone_takes_them()
+    pages = pods.pages
+    await wait(10)
+    expect(pods.host == "phone" and pods.pages == pages, "you pick the phone later: an old --claim must not take them back")
+
+
+async def s_call_back_after_phone(pods: AirPods, world: World) -> None:
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(5)
+    pods.phone_takes_them()
+    await wait(3)
+    pods.phone_lets_go()
+    pods.last_host = "bridge"
+    pods._come_back()  # they come back to the PC by themselves, without going through the case
+    await wait(5)
+    expect(connected(pods), "they call the bridge: accepted")
+    pods.walk_away()
+    await wait(20)
+    pods.come_back()
+    await wait(6)
+    expect(connected(pods), "out of range and back: reconnects, the phone no longer counts")
+
+
+async def s_identity_key_changed(pods: AirPods, world: World) -> None:
+    world.bridge.irk = bytes(16)  # the saved one is from before resetting the AirPods
+    world.bridge.ours.clear()
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(6)
+    expect(not connected(pods), "setup: their adverts are not recognised")
+    world.bridge.claim_until = time.monotonic() + ab.CLAIM_S  # connected by hand
+    world.bridge.wake.set()
+    await wait(5)
+    expect(connected(pods), "connected on request")
+    pods._drop_bridge(0x08)
+    await wait(8)
+    expect(connected(pods), "with the new key it recognises them again")
+
+
+async def s_two_hand_overs(pods: AirPods, world: World) -> None:
+    pods.restart_takes = 0.5
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(10)
+    pods.put(L="hand")
+    await asyncio.sleep(0.15)
+    pods.primary = "R"
+    await asyncio.sleep(0.3)  # the sound is restarting...
+    pods.put(L="ear")
+    await asyncio.sleep(0.1)
+    pods.put(R="hand")  # ...and you change buds again
+    await asyncio.sleep(0.6)
+    pods.primary = "L"
+    await asyncio.sleep(1.2)
+    expect(pods.audio_restarts == 2, f"two hand-overs: two restarts ({pods.audio_restarts})")
+
+
+async def s_resume_note_survives_a_failure(pods: AirPods, world: World) -> None:
+    pods.put(lid=True, L="ear", R="ear")
+    await wait(5)
+    pods.put(lid=False)
+    page, pods.page = pods.page, lambda: False
+    await world.restart(down_for=0.2)
+    await wait(6)
+    expect(pods.host == "phone" and "could not connect" in world.log.getvalue(), "setup: the first attempts fail")
+    pods.page = page
+    expect((world.workdir / "bridge-state.json").exists(), "a failed attempt keeps the note for the next restart")
+
+
 SCENARIOS = [
     ("in the case, lid open, in the hand: no connection", s_case_lid_hand, {}),
     ("wear one bud, then the other", s_wear_one_then_other, {}),
@@ -989,6 +1174,16 @@ SCENARIOS = [
     ("a bud takes over late", s_late_hand_over, {}),
     ("radio jam restarts the sound", s_radio_jam, {}),
     ("microphone stalls, or usage unknown", s_mic_stall_and_unknown, {}),
+    ("link drops while the setup waits for an answer", s_drop_while_setup_waits, {}),
+    ("link drops while it is encrypted", s_drop_during_auth, {}),
+    ("the virtual microphone does not open", s_microphone_does_not_open, {}),
+    ("a virtual device cannot be closed", s_close_fails, {}),
+    ("the capture or the decoder dies", s_audio_dies, {}),
+    ("--claim while already connecting, then the phone", s_claim_while_connecting, {"phone": True}),
+    ("they come back from the phone, then out of range", s_call_back_after_phone, {}),
+    ("the identity key changed", s_identity_key_changed, {}),
+    ("two hand-overs in a row", s_two_hand_overs, {}),
+    ("the resume note survives a failed attempt", s_resume_note_survives_a_failure, {"phone": True}),
 ]
 
 

@@ -8,6 +8,7 @@ A Windows backend would offer the same two classes on top of VB-CABLE devices.
 
 from __future__ import annotations
 
+import functools
 import pathlib
 import queue
 import subprocess
@@ -16,6 +17,8 @@ import threading
 import time
 
 import numpy as np
+
+from limiter import Compensator
 
 SINK_NAME = "airpods_ub500"
 SINK_DESC = "AirPods (UB500)"
@@ -96,6 +99,22 @@ def media_key(name: str) -> None:
             print(f"stem presses: cannot reach the media player over D-Bus ({last_error!r})")
 
 
+@functools.cache
+def _raw() -> list[str]:
+    """--raw if this pw-cat has it. Without it, recent PipeWire (1.6) treats "-" as an audio file with
+    a header (AU), both ways; older ones (1.2) always use bare samples there and refuse the option."""
+    try:
+        usage = subprocess.run(["pw-cat", "--help"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return ["--raw"] if "--raw" in usage.stdout + usage.stderr else []
+
+
+def _ended(name: str, process: subprocess.Popen) -> str | None:
+    code = process.poll()
+    return None if code is None else f"{name} ended ({code})"
+
+
 AUDIBLE = 0.001  # samples below this (-60 dBFS) count as silence
 
 
@@ -118,12 +137,13 @@ class LivePcm:
         # PipeWire scales what we capture by the speaker volume (cubic). The volume is sent to the
         # AirPods instead (AVRCP), so we undo PipeWire's gain here: capture float, divide, convert.
         self.compensation = 1.0
+        self.compensator = Compensator(rate)
         self.last_sound = float("-inf")
         self._pending = b""
         cmd = [
             "pw-record",
             "-P", f'{{ media.class=Audio/Sink node.name={SINK_NAME} node.description="{SINK_DESC}" }}',
-            "--rate", str(rate), "--channels", "2", "--format", "f32", "--latency", "20ms", "-",
+            "--rate", str(rate), "--channels", "2", "--format", "f32", "--latency", "20ms", *_raw(), "-",
         ]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         threading.Thread(target=self._reader, daemon=True).start()
@@ -150,7 +170,8 @@ class LivePcm:
             raw = self._pending + raw
             usable = len(raw) - len(raw) % 8  # whole stereo f32 frames
             self._pending = raw[usable:]
-            samples = np.frombuffer(raw[:usable], dtype=np.float32) * self.compensation
+            samples = np.frombuffer(raw[:usable], dtype=np.float32)
+            samples = self.compensator.apply(samples, self.compensation)
             if samples.size and np.abs(samples).max() > AUDIBLE:
                 self.last_sound = time.monotonic()
             chunk = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
@@ -181,6 +202,10 @@ class LivePcm:
                         self.primed = False  # refill before resuming, avoids crackle
                         self.underruns += 1
             yield out
+
+    def broken(self) -> str | None:
+        """Why it does not work any more, or None."""
+        return _ended("pw-record", self.proc)
 
     def close(self) -> None:
         self.proc.terminate()
@@ -222,15 +247,19 @@ class LiveMic:
         self.decoder = subprocess.Popen(
             [sys.executable, str(ELD_DECODER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE
         )
-        self.player = subprocess.Popen(
-            [
-                "pw-cat", "--playback",
-                "-P", f'{{ media.class=Audio/Source node.name={MIC_NAME} node.description="{MIC_DESC}" }}',
-                "--rate", "64000", "--channels", "1", "--format", "s16", "--latency", "20ms", "-",
-            ],
-            stdin=self.decoder.stdout,
-            stderr=subprocess.DEVNULL,
-        )
+        try:
+            self.player = subprocess.Popen(
+                [
+                    "pw-cat", "--playback",
+                    "-P", f'{{ media.class=Audio/Source node.name={MIC_NAME} node.description="{MIC_DESC}" }}',
+                    "--rate", "64000", "--channels", "1", "--format", "s16", "--latency", "20ms", *_raw(), "-",
+                ],
+                stdin=self.decoder.stdout,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            self.decoder.terminate()
+            raise
         self.decoder.stdout.close()
         self.queue: queue.Queue[bytes | None] = queue.Queue(maxsize=max_units)
         self.dropped = 0
@@ -254,6 +283,10 @@ class LiveMic:
                 self.decoder.stdin.flush()
             except (BrokenPipeError, ValueError):
                 return
+
+    def broken(self) -> str | None:
+        """Why it does not work any more, or None."""
+        return _ended("the decoder", self.decoder) or _ended("pw-cat", self.player)
 
     def close(self) -> None:
         try:

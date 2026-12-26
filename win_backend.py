@@ -47,6 +47,8 @@ import comtypes  # noqa: E402, F401
 import numpy as np  # noqa: E402
 import sounddevice as sd  # noqa: E402
 
+from limiter import Compensator  # noqa: E402
+
 HERE = pathlib.Path(__file__).resolve().parent
 SPEAKER = os.environ.get("PODS_SPEAKER", "S/PDIF")
 MIC_CABLE = os.environ.get("PODS_MIC_CABLE", "VB-Audio Virtual Cable")
@@ -136,6 +138,23 @@ def _default_id(flow: int, role: int) -> str | None:
         return None  # no default device for that role
 
 
+FORM_FACTOR = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E} 0"  # PKEY_AudioEndpoint_FormFactor
+# What people listen to or talk into, best first: speakers, headphones, headset, line, HDMI / microphone, headset, line
+REAL_FORMS = {RENDER: (1, 3, 5, 2, 9), CAPTURE: (4, 5, 2)}
+
+
+def _real_endpoints(flow: int) -> list[str]:
+    """Ids of the active endpoints somebody can really hear or talk into (no cables), best first."""
+    forms = REAL_FORMS[flow]
+    found = []
+    for dev_id, name, dev in _endpoints(flow):
+        form = dev.properties.get(FORM_FACTOR)
+        ours = dev_id == SPEAKER or SPEAKER.lower() in name.lower() or MIC_CABLE.lower() in name.lower()
+        if form in forms and not ours and "vb-audio" not in name.lower():
+            found.append((forms.index(form), dev_id))
+    return [dev_id for _, dev_id in sorted(found, key=lambda f: f[0])]
+
+
 ROLES = (0, 1, 2)  # eConsole, eMultimedia, eCommunications
 
 
@@ -202,9 +221,24 @@ class DefaultSwitch:
     def restore(self) -> None:
         if not self.ours:
             return
-        for role, dev_id in self.previous.items():
-            if _default_id(self.flow, role) == self.ours:  # the user did not pick another meanwhile
+        others = None
+        for role in ROLES:
+            if _default_id(self.flow, role) != self.ours:  # the user picked another meanwhile
+                continue
+            if role in self.previous:
+                self._set(self.previous[role], role)
+                if _default_id(self.flow, role) != self.ours:
+                    continue
+            # The previous one is gone (unplugged) or was never noted: any real one is better than
+            # a cable nobody hears.
+            if others is None:
+                others = _real_endpoints(self.flow)
+            for dev_id in others:
                 self._set(dev_id, role)
+                if _default_id(self.flow, role) != self.ours:
+                    break
+            else:
+                print("no other audio device to go back to: choose one in Windows")
         self.ours = None
         self._save(self.flow, None)
 
@@ -348,6 +382,8 @@ class LivePcm:
         self.scaled = not _volume_in_driver(found[2])
         self.slider_gain = 1.0
         self.compensation = 1.0
+        self.compensator = Compensator(rate)
+        self.failure: str | None = None
         self.last_sound = float("-inf")
         self.loopback = soundcard.get_microphone(found[0], include_loopback=True)
         self.stopping = threading.Event()
@@ -377,12 +413,17 @@ class LivePcm:
         try:
             with self.loopback.recorder(samplerate=self.rate, channels=2, blocksize=self.BLOCK) as rec:
                 while not self.stopping.is_set():
-                    samples = rec.record(numframes=self.BLOCK).reshape(-1) * self.compensation
+                    samples = rec.record(numframes=self.BLOCK).reshape(-1)
+                    samples = self.compensator.apply(samples, self.compensation)
                     if np.abs(samples).max() > AUDIBLE:
                         self.last_sound = time.monotonic()
                     self.jitter.push((np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
         except Exception as error:  # noqa: BLE001 - endpoint removed, format change...
-            print(f"speaker loopback stopped: {error!r}")
+            self.failure = f"loopback: {error!r}"
+
+    def broken(self) -> str | None:
+        """Why it does not work any more, or None."""
+        return self.failure
 
     def silent_for(self) -> float:
         """Seconds since something audible last played (above -60 dBFS)."""
@@ -417,7 +458,7 @@ class LiveMic:
     """
 
     def __init__(self, max_units: int = 40, prefill_ms: int = 60, max_ms: int = 300) -> None:
-        device = _mic_output_device()
+        self.stream = self.switch = None  # so close() works however far we get
         self.decoder = subprocess.Popen(
             [str(PYTHON), str(ELD_DECODER)],
             stdin=subprocess.PIPE,
@@ -429,10 +470,24 @@ class LiveMic:
         self.queue: queue.Queue[bytes | None] = queue.Queue(maxsize=max_units)
         self.dropped = 0
         self.jitter = JitterBuffer(MIC_RATE * 2 // 1000, 2, prefill_ms, max_ms)
-        found = _mic_endpoint(CAPTURE)
-        self.switch = DefaultSwitch(found[0] if found else None, CAPTURE)
-        self.stream = sd.RawOutputStream(
-            device=device,
+        try:
+            try:
+                self._open()
+            except Exception:  # noqa: BLE001 - PortAudio only looks for devices when it starts: again
+                sd._terminate()
+                sd._initialize()
+                self._open()
+            found = _mic_endpoint(CAPTURE)
+            self.switch = DefaultSwitch(found[0] if found else None, CAPTURE)
+        except BaseException:
+            self.close()
+            raise
+        threading.Thread(target=self._writer, daemon=True).start()
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _open(self) -> None:
+        stream = sd.RawOutputStream(
+            device=_mic_output_device(),
             samplerate=MIC_RATE,
             channels=1,
             dtype="int16",
@@ -440,9 +495,12 @@ class LiveMic:
             extra_settings=sd.WasapiSettings(auto_convert=True),  # Windows resamples to the cable's rate
             callback=self._callback,
         )
-        threading.Thread(target=self._writer, daemon=True).start()
-        threading.Thread(target=self._reader, daemon=True).start()
-        self.stream.start()
+        try:
+            stream.start()
+        except BaseException:
+            stream.close()
+            raise
+        self.stream = stream
 
     def write(self, unit: bytes) -> None:
         try:
@@ -475,12 +533,25 @@ class LiveMic:
             self.queue.put_nowait(None)
         except queue.Full:
             pass
+        stream, self.stream = self.stream, None  # it may be called twice
         try:
-            self.stream.stop()
-            self.stream.close()
+            if stream:
+                stream.stop()
+                stream.close()
         finally:
-            self.decoder.terminate()
-            self.switch.restore()
+            try:
+                self.decoder.terminate()
+            finally:
+                if self.switch:
+                    self.switch.restore()
+
+    def broken(self) -> str | None:
+        """Why it does not work any more, or None."""
+        if self.decoder.poll() is not None:
+            return f"the decoder ended ({self.decoder.returncode})"
+        if self.stream is None or not self.stream.active:
+            return "the cable does not take sound any more"
+        return None
 
 
 # ---- system volume of the speaker output (Core Audio) ---------------------------------------------

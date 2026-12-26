@@ -114,6 +114,11 @@ class VolumeSync:
         self.from_airpods: int | None = None
         self.hardware = False  # True while the AirPods accept AVRCP absolute volume
 
+    def use(self, speaker) -> None:
+        """The speaker was opened again: this is the new one."""
+        self.speaker = speaker
+        self.current = None  # so poll_system tells it the volume
+
     def to_avrcp(self, volume: float, muted: bool, *_) -> int:
         return 0 if muted else max(0, min(AVRCP_MAX, round(volume * AVRCP_MAX)))
 

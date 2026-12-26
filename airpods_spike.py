@@ -45,6 +45,7 @@ from sbc_encoder import SbcEncoder
 
 HERE = pathlib.Path(__file__).resolve().parent
 PAGE_TIMEOUT_S = 10
+HANG_UP_S = 3  # to close a link that may already be gone
 TRANSPORT = os.environ.get("SPIKE_TRANSPORT", "usb:2357:0604")  # TP-Link UB500
 KEYS_FILE = HERE / "spike-keys.json"
 os.environ.setdefault("BUMBLE_RTK_FIRMWARE_DIR", str(HERE / "firmware"))
@@ -143,13 +144,29 @@ async def cmd_scan(seconds: float) -> None:
             print("nothing found")
 
 
+async def quietly(step, timeout: float) -> None:
+    """Runs one step of hanging up. Whatever goes wrong with it (the link may already be gone) must not
+    skip the next ones. Bumble also raises CancelledError when the link drops: only ours goes on."""
+    try:
+        await asyncio.wait_for(step, timeout)
+    except Exception:  # noqa: BLE001
+        pass
+    except asyncio.CancelledError:
+        if asyncio.current_task().cancelling():
+            raise
+
+
 async def connect(device: Device, address: str):
     print(f"[{ts()}] connecting to {address} ...")
     # Reachable AirPods answer a page in 1-2 s; meanwhile the bridge cannot take their own call
     conn = await device.connect(address, transport=PhysicalTransport.BR_EDR, timeout=PAGE_TIMEOUT_S)
     print(f"[{ts()}] ACL up, authenticating (pairs on first run) ...")
-    await conn.authenticate()
-    await conn.encrypt()
+    try:
+        await conn.authenticate()
+        await conn.encrypt()
+    except BaseException:  # the caller never gets conn, so nobody else could close the link
+        await quietly(conn.disconnect(), HANG_UP_S)
+        raise
     print(f"[{ts()}] link encrypted")
     return conn
 

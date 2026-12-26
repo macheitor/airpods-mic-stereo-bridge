@@ -96,6 +96,9 @@ MIC_OFF_SETTLE_S = 0.5  # after turning it off, wait this long before restarting
 MIC_STALL_S = 1.5  # no mic audio for this long while wanted: ask for it again...
 MIC_RESTART_S = 2.5  # ...at most this often
 CLAIM_S = 30  # --claim keeps trying to connect for this long
+SETUP_TIMEOUT_S = 40  # to have the sound running once linked (the AAP handshake alone may take ~20 s)
+AUDIO_CHECK_S = 1  # look this often whether the virtual speaker and microphone still work...
+AUDIO_REOPEN_S = 10  # ...and open one that stopped again at most this often
 
 
 def apple_proximity(data_bytes: bytes) -> bytes | None:
@@ -315,16 +318,15 @@ class Bridge:
             else:
                 self.connecting = True
                 try:
-                    conn = await spike.connect(device, self.address)
+                    conn = await spike.connect(device, self.address)  # hangs up by itself if it fails
                 finally:
                     self.connecting = False
-        except Exception as error:  # noqa: BLE001 - page timeout, refused, ...
+        except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - page timeout, refused, ...
+            if self.shutting_down(error):
+                raise
             print(f"[{ts()}] could not connect: {error}")
             if conn is not None:
-                try:
-                    await asyncio.wait_for(conn.disconnect(), 3)
-                except Exception:  # noqa: BLE001
-                    pass
+                await spike.quietly(conn.disconnect(), spike.HANG_UP_S)
             return None
         self.connected = True
         self.worn_at_disconnect = False
@@ -340,72 +342,143 @@ class Bridge:
         tasks: list[asyncio.Task] = []
         stream = pump = None
         aap = None
-        try:
+
+        async def set_up() -> None:
+            nonlocal aap, stream, pump
             # Virtual devices live only while connected, like real Bluetooth headphones: when the
             # AirPods are elsewhere the system falls back to another output instead of going silent.
-            self.speaker, self.mic = LivePcm(RATE), LiveMic()
+            # One at a time: if the microphone fails, the speaker is already ours to close.
+            self.speaker = LivePcm(RATE)
+            self.mic = LiveMic()
             channel = await conn.create_l2cap_channel(
                 spec=l2cap.ClassicChannelSpec(psm=spike.CONTROL_PSM, mtu=2048)
             )
             aap = spike.Aap(channel)
             aap.capture = self.mic
             await aap.handshake()
-            if self.irk is None:
-                aap.send(proximity.REQUEST_PROXIMITY_KEYS)
+            aap.send(proximity.REQUEST_PROXIMITY_KEYS)  # every time: resetting the AirPods may change them
             tasks.append(asyncio.create_task(self.drain_reports(aap)))
             await asyncio.sleep(AAP_SETTLE_S)
             stream, pump = await spike.start_a2dp(
                 conn,
                 "system audio",
                 0,
-                pcm_factory=lambda rate, size: self.speaker.chunks(size),
+                pcm_factory=lambda rate, size: self.speaker_chunks(size),
                 skip=self.radio_jammed,
             )
             tasks.append(asyncio.create_task(self.run_mic_on_demand(aap, stream, conn)))
             tasks.append(asyncio.create_task(self.restart_audio_on_swap(aap, stream, conn)))
             tasks.append(asyncio.create_task(self.restart_audio_after_jam(stream, conn)))
-            tasks.append(asyncio.create_task(VolumeSync(self.speaker).run(conn)))
+            volume_sync = VolumeSync(self.speaker)
+            tasks.append(asyncio.create_task(volume_sync.run(conn)))
+            tasks.append(asyncio.create_task(self.watch_audio(aap, volume_sync)))
             tasks.append(asyncio.create_task(self.watch_health()))
             tasks.append(asyncio.create_task(self.remember_connected()))
             print(f"[{ts()}] bridge connected: speaker '{SINK_DESC}', microphone '{MIC_DESC}'")
             self.claim_until = 0.0
+            self.armed = True  # they are here: whatever took them before is over
             self.ready.set()
-            waiters = [asyncio.create_task(gone.wait()), asyncio.create_task(self.stop.wait())]
-            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-            for w in waiters:
-                w.cancel()
+
+        # Bumble leaves some requests (SDP, AVDTP) waiting forever if the link drops before the answer:
+        # so the setup runs apart, and ends when the link does.
+        setup = asyncio.create_task(set_up())
+        waiters = [asyncio.create_task(gone.wait()), asyncio.create_task(self.stop.wait())]
+        try:
+            done, _ = await asyncio.wait([setup, *waiters], timeout=SETUP_TIMEOUT_S, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                raise TimeoutError(f"the sound was not running {SETUP_TIMEOUT_S} s after connecting")
+            if setup in done:
+                setup.result()  # raises what went wrong, if anything
+                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            elif gone.is_set():
+                print(f"[{ts()}] the link dropped while setting up the sound")
         except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - keep the daemon alive
             # Bumble aborts pending requests with CancelledError when the link drops mid-setup
             # ("abort: disconnection event occurred"): a failed session, not our shutdown.
-            if isinstance(error, asyncio.CancelledError) and asyncio.current_task().cancelling():
+            if self.shutting_down(error):
                 raise
             print(f"[{ts()}] session error: {error!r}")
             if not isinstance(error, asyncio.CancelledError):
                 traceback.print_exc()
         finally:
-            for t in tasks:
-                t.cancel()
-            if pump:
-                try:
-                    await pump.stop()
-                except Exception:  # noqa: BLE001
-                    pass
-            if not gone.is_set():
-                try:
+            try:
+                for t in (setup, *waiters, *tasks):
+                    t.cancel()
+                await asyncio.wait([setup])
+                if not setup.cancelled():
+                    setup.exception()  # seen: asyncio would complain about it otherwise
+                if pump:
+                    await spike.quietly(pump.stop(), 2)
+                if not gone.is_set():
                     if aap:
-                        aap.send(spike.UPLINK_STOP)
+                        try:
+                            aap.send(spike.UPLINK_STOP)
+                        except Exception:  # noqa: BLE001 - its channel may already be gone
+                            pass
                     if stream:
-                        await asyncio.wait_for(stream.stop(), 2)
-                    await asyncio.wait_for(conn.disconnect(), 3)
-                except Exception:  # noqa: BLE001 - the link may already be gone
-                    pass
-            for obj in (self.speaker, self.mic):
-                if obj:
-                    obj.close()
-            self.speaker = self.mic = None
-            self.connected = False
-            self.ready.clear()
+                        await spike.quietly(stream.stop(), 2)
+                    await spike.quietly(conn.disconnect(), spike.HANG_UP_S)
+            finally:
+                self.close_audio()
+                self.connected = False
+                self.ready.clear()
         return reason_box[0] if reason_box else None
+
+    @staticmethod
+    def shutting_down(error: BaseException) -> bool:
+        """True if error is our own cancellation (Ctrl+C), not Bumble's CancelledError for a lost link."""
+        return isinstance(error, asyncio.CancelledError) and asyncio.current_task().cancelling() > 0
+
+    # ---- the virtual speaker and microphone -------------------------------------------------------
+    def close_audio(self) -> None:
+        devices = (self.speaker, self.mic)
+        self.speaker = self.mic = None
+        for device in devices:
+            self.close_device(device)
+
+    @staticmethod
+    def close_device(device) -> None:
+        if device:
+            try:
+                device.close()
+            except Exception as error:  # noqa: BLE001 - e.g. the cable is gone: must not stop the bridge
+                print(f"[{ts()}] could not close {type(device).__name__}: {error!r}")
+
+    def speaker_chunks(self, size: int):
+        """PCM of whatever self.speaker is now: watch_audio() may replace it while the stream runs."""
+        speaker = chunks = None
+        while True:
+            if speaker is not self.speaker:
+                speaker = self.speaker
+                chunks = speaker.chunks(size) if speaker else None
+            yield next(chunks) if chunks else bytes(size)
+
+    async def watch_audio(self, aap: spike.Aap, volume_sync: VolumeSync) -> None:
+        """The capture or the microphone can die while the link carries on (format changed, audio
+        service restarted, decoder gone): only silence would flow. Opens that one again."""
+        not_before = {"speaker": 0.0, "mic": 0.0}
+        while True:
+            await asyncio.sleep(AUDIO_CHECK_S)
+            for name, make in (("speaker", lambda: LivePcm(RATE)), ("mic", lambda: LiveMic())):
+                old = getattr(self, name)
+                why = old.broken()
+                now = time.monotonic()
+                if not why or now < not_before[name]:
+                    continue
+                not_before[name] = now + AUDIO_REOPEN_S
+                print(f"[{ts()}] the virtual {name} stopped ({why}): opening it again")
+                self.close_device(old)  # the system goes back to the previous device meanwhile
+                try:
+                    new = make()
+                except Exception as error:  # noqa: BLE001 - not there yet: old stays broken, so tried again
+                    print(f"[{ts()}] could not open the virtual {name}: {error!r}; trying again in {AUDIO_REOPEN_S} s")
+                    continue
+                setattr(self, name, new)
+                if name == "speaker":
+                    volume_sync.use(new)
+                else:
+                    aap.capture = new
+                print(f"[{ts()}] the virtual {name} works again")
 
     async def secure_incoming(self, conn) -> None:
         """The AirPods called us: they start authentication and encryption themselves. Starting it
@@ -436,8 +509,10 @@ class Bridge:
         while True:
             sdu = await aap.queue.get()
             keys = proximity.parse_keys_reply(sdu)
-            if keys:
+            if keys and keys[0] != self.irk:
                 self.irk = keys[0]
+                self.ours.clear()  # sorted out with the previous key
+                self.not_ours.clear()
                 self.keys.save(self.address, *keys)
                 print(f"[{ts()}] got the AirPods' proximity keys: automatic reconnection enabled")
 
@@ -463,7 +538,7 @@ class Bridge:
         queue = self.device.host.acl_packet_queue
         last = time.monotonic()
         next_report = last + HEALTH_REPORT_S
-        before = None
+        before = devices = None
         peak = 0
         next_clock = last + CLOCK_REPORT_S
         while True:
@@ -478,6 +553,8 @@ class Bridge:
             if now < next_report:
                 continue
             next_report = now + HEALTH_REPORT_S
+            if devices != (self.speaker, self.mic):  # opened again: their counters start from zero
+                devices, before = (self.speaker, self.mic), None
             counts = (self.speaker.underruns, self.speaker.dropped_ms, self.mic.dropped, self.stale_dropped)
             if before is not None and counts != before:
                 underruns, dropped_ms, mic_dropped, stale = (a - b for a, b in zip(counts, before))
@@ -539,6 +616,23 @@ class Bridge:
         the bud left in the ear then stays silent although the link and the stream carry on
         (seen on 22-12: audio back only after reconnecting). Restart the stream (A2DP suspend +
         start) when that happens; if that fails, drop the link so the bridge reconnects."""
+        swaps: asyncio.Queue[float] = asyncio.Queue()
+        watcher = asyncio.create_task(self.watch_swaps(aap, swaps))  # apart: they can swap again meanwhile
+        try:
+            while True:
+                seen_at = await swaps.get()
+                await asyncio.sleep(SWAP_SETTLE_S)
+                while not swaps.empty():  # this restart covers those too
+                    swaps.get_nowait()
+                print(f"[{ts()}] the other bud took over: restarting the audio stream")
+                if not await self.restart_audio(stream, conn):
+                    return
+                print(f"[{ts()}] audio back {(time.monotonic() - seen_at) * 1000:.0f} ms after the hand-over")
+        finally:
+            watcher.cancel()
+
+    async def watch_swaps(self, aap: spike.Aap, swaps: asyncio.Queue[float]) -> None:
+        """Puts in swaps the time of each hand-over between the buds."""
         primary_out_at: float | None = None
         last = aap.ear
         while True:
@@ -556,15 +650,9 @@ class Bridge:
                 # late (seen 18 s after taking the primary out). With both worn it cannot be told apart from
                 # putting the same bud back in, so only soon after.
                 swapped = now_s != EAR_IN or now - primary_out_at < SWAP_WINDOW_S
-                primary_seen_at = now
                 primary_out_at = None
-                if not swapped:
-                    continue
-                await asyncio.sleep(SWAP_SETTLE_S)
-                print(f"[{ts()}] the other bud took over: restarting the audio stream")
-                if not await self.restart_audio(stream, conn):
-                    return
-                print(f"[{ts()}] audio back {(time.monotonic() - primary_seen_at) * 1000:.0f} ms after the hand-over")
+                if swapped:
+                    swaps.put_nowait(now)
 
     async def restart_audio_after_jam(self, stream, conn) -> None:
         """After a radio jam the AirPods can stay silent although packets flow again (seen on 25-12:
@@ -600,7 +688,7 @@ class Bridge:
                 await asyncio.wait_for(stream.start(), 3)
             except Exception as error:  # noqa: BLE001
                 print(f"[{ts()}] could not restart the audio stream ({error!r}): reconnecting")
-                await conn.disconnect()
+                await spike.quietly(conn.disconnect(), spike.HANG_UP_S)
                 return False
             self.audio_restarted_at = time.monotonic()
             print(f"[{ts()}] audio stream restarted ({(time.monotonic() - began) * 1000:.0f} ms)")
@@ -688,7 +776,10 @@ class Bridge:
                     break
                 self.wake.clear()
                 reason = await self.session()
-                if reason != 0x00:  # 0x00: the adapter went away under us (USB), not the AirPods
+                if self.incoming is None:
+                    self.wake.clear()  # e.g. --claim while already connecting: served, must not page again now
+                # 0x00: the adapter went away under us (USB), not the AirPods. None: never connected
+                if reason:
                     self.forget_connected()  # an orderly end: nothing to resume after a restart
                 if reason is None:
                     continue
@@ -703,9 +794,7 @@ class Bridge:
             await self.device.stop_scanning()
 
     def close(self) -> None:
-        for obj in (self.speaker, self.mic):
-            if obj:
-                obj.close()
+        self.close_audio()
 
 
 def paired_address() -> str:
