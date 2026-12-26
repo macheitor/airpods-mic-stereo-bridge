@@ -1,0 +1,5 @@
+# TP-Link UB500 (RTL8761BUV) reserved for the AirPods bridge (Bumble, via libusb).
+# 1) Let the logged-in user open it. Numbered below 73 so systemd's uaccess ACL applies; plugdev as a fallback.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{idVendor}=="2357", ATTRS{idProduct}=="0604", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+# 2) Keep the kernel/BlueZ off it: release any interface the btusb driver binds.
+ACTION=="add|bind", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", DRIVER=="btusb", ATTRS{idVendor}=="2357", ATTRS{idProduct}=="0604", RUN+="/bin/sh -c 'echo -n %k > /sys/bus/usb/drivers/btusb/unbind'"
